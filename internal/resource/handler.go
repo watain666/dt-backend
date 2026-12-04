@@ -8,6 +8,7 @@ import (
 )
 
 type Resource struct {
+	TelegramNudgeEnabled   bool             `json:"telegram_nudge_enabled"`
 	Idp                    identityProvider `json:"identity_provider" binding:"omitempty"`
 	MinVersion             string           `json:"min_version" binding:"omitempty"`
 	APIVersion             string           `json:"api_version" binding:"omitempty"`
@@ -38,6 +39,7 @@ func NewHandler(cfg *config.Config) *Handler {
 
 func (h *Handler) getResource(c *gin.Context) {
 	c.JSON(200, &Resource{
+		TelegramNudgeEnabled: h.config.Telegram.Token != "",
 		Idp: identityProvider{
 			Auth_url:  h.config.OAuth2Config.AuthURL,
 			Client_ID: h.config.OAuth2Config.ClientID,

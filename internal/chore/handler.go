@@ -4168,6 +4168,7 @@ func indexOf(arr []chModel.ChoreAssignees, value int) int {
 
 // region: request models
 type NudgeRequest struct {
+	Delivery     string `json:"delivery,omitempty" binding:"omitempty,oneof=push telegram"`
 	AllAssignees bool   `json:"all_assignees"`     // If true, send to all assignees; if false, send to current assignee
 	Message      string `json:"message,omitempty"` // Optional custom message
 }
@@ -4222,6 +4223,11 @@ func (h *Handler) SendNudgeNotification(c *gin.Context) {
 	if err != nil {
 		log.Error("Chore not found or access denied", "error", err, "choreID", choreID)
 		c.JSON(http.StatusNotFound, gin.H{"error": "Chore not found"})
+		return
+	}
+
+	if req.Delivery == "telegram" {
+		h.sendTelegramNudge(c, chore, currentUser, req)
 		return
 	}
 
