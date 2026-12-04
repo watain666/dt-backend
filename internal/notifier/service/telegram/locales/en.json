@@ -1,0 +1,9 @@
+{
+  "due_assigned": "📅 Reminder: *%s* is due today and assigned to %s.",
+  "due_anyone": "📅 Reminder: *%s* is due today and can be completed by anyone.",
+  "pre_due_assigned": "⏰ Reminder: *%s* is due soon and assigned to %s.",
+  "pre_due_anyone": "⏰ Reminder: *%s* is due soon and can be completed by anyone.",
+  "overdue_assigned": "⚠️ Reminder: *%s* is overdue and assigned to %s.",
+  "overdue_anyone": "⚠️ Reminder: *%s* is overdue and can be completed by anyone.",
+  "completed": "🎉 *%s* is completed! Great job, %s! 🌟"
+}

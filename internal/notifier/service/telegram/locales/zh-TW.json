@@ -1,0 +1,9 @@
+{
+  "due_assigned": "📅 提醒：*%s* 已到期，執行人：%s。",
+  "due_anyone": "📅 提醒：*%s* 已到期，任何成員皆可完成。",
+  "pre_due_assigned": "⏰ 提醒：*%s* 即將到期，執行人：%s。",
+  "pre_due_anyone": "⏰ 提醒：*%s* 即將到期，任何成員皆可完成。",
+  "overdue_assigned": "⚠️ 提醒：*%s* 已逾期，執行人：%s。",
+  "overdue_anyone": "⚠️ 提醒：*%s* 已逾期，任何成員皆可完成。",
+  "completed": "🎉 *%s* 已完成！謝謝你，%s！🌟"
+}

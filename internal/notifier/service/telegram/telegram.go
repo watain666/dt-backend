@@ -15,7 +15,8 @@ import (
 )
 
 type TelegramNotifier struct {
-	bot *tgbotapi.BotAPI
+	bot      *tgbotapi.BotAPI
+	language string
 }
 
 func NewTelegramNotifier(config *config.Config) *TelegramNotifier {
@@ -26,7 +27,8 @@ func NewTelegramNotifier(config *config.Config) *TelegramNotifier {
 	}
 
 	return &TelegramNotifier{
-		bot: bot,
+		bot:      bot,
+		language: normalizeLanguage(config.Telegram.Language),
 	}
 }
 
@@ -51,7 +53,7 @@ func (tn *TelegramNotifier) SendChoreCompletion(c context.Context, chore *chMode
 
 	}
 
-	text := fmt.Sprintf("🎉 *%s* is completed! is off the list, %s! 🌟 ", chore.Name, user.DisplayName)
+	text := message(tn.language, "completed", escapeName(chore.Name), escapeName(user.DisplayName))
 	for _, target := range targets {
 		msg := tgbotapi.NewMessage(target, text)
 
@@ -76,7 +78,7 @@ func (tn *TelegramNotifier) SendNotification(c context.Context, notification *nM
 		return err
 	}
 
-	msg := tgbotapi.NewMessage(chatID, notification.Text)
+	msg := tgbotapi.NewMessage(chatID, notificationText(notification, tn.language))
 	msg.ParseMode = "Markdown"
 	_, err = tn.bot.Send(msg)
 	if err != nil {

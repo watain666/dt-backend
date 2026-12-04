@@ -102,7 +102,8 @@ type FeatureLimitsConfig struct {
 }
 
 type TelegramConfig struct {
-	Token string `mapstructure:"token" yaml:"token"`
+	Token    string `mapstructure:"token" yaml:"token"`
+	Language string `mapstructure:"language" yaml:"language" default:"en"`
 }
 
 type PushoverConfig struct {
@@ -310,6 +311,9 @@ func NewConfig() *Config {
 }
 
 func configEnvironmentOverrides(config *Config) {
+	if language := os.Getenv("DONETICK_TELEGRAM_LANGUAGE"); language != "" {
+		config.Telegram.Language = language
+	}
 	if os.Getenv("DONETICK_TELEGRAM_TOKEN") != "" {
 		config.Telegram.Token = os.Getenv("DONETICK_TELEGRAM_TOKEN")
 	}
