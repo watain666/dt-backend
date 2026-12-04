@@ -36,7 +36,7 @@ func TestTelegramNudgeEndpoint(t *testing.T) {
 		wantStatus, wantSent int
 		delivery             string
 	}{
-		{"self and configured group", false, false, 1, 200, 2, "telegram"},
+		{"configured group replaces personal", false, false, 1, 200, 1, "telegram"},
 		{"private task stays personal", true, false, 1, 200, 1, "telegram"},
 		{"unrelated user cannot send private task", true, false, 2, 404, 0, "telegram"},
 		{"provider failure is not success", false, true, 1, 502, 0, "telegram"},
@@ -100,8 +100,12 @@ func TestTelegramNudgeEndpoint(t *testing.T) {
 			if tc.wantStatus == 404 || tc.wantStatus == 400 {
 				require.Empty(t, calls)
 			}
-			if tc.wantSent == 2 {
-				require.Equal(t, []string{"123", "-100321"}, calls)
+			if tc.wantStatus == 200 {
+				if tc.private {
+					require.Equal(t, []string{"123"}, calls)
+				} else {
+					require.Equal(t, []string{"-100321"}, calls)
+				}
 			}
 			var existing nModel.Notification
 			require.NoError(t, db.First(&existing, scheduled.ID).Error)

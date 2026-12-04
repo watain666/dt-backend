@@ -20,3 +20,12 @@ Webhook 事件內容、收件人、群組 Chat ID 與排程時間不受語言設
 
 驗證：`go test ./config ./internal/notifier/...`。
 Telegram 測試使用模擬 HTTP transport，不會對真實使用者或群組送出訊息。
+
+## 個人與群組收件位置
+
+共用任務啟用 `notificationMetadata.circleGroup` 並指定有效的負數
+`circleGroupID` 後，Telegram 即時提醒、排程提醒與完成通知只送指定群組，
+不會再另外傳送個人提醒。群組提醒不要求成員設定個人 Telegram Chat ID。
+
+未指定群組的任務使用原本的個人通知設定；私人任務與私人專案中的任務
+不會送到共用群組，即使舊資料仍保留群組欄位。專案名稱本身不決定通知目的地。

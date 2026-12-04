@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-func TestTelegramNudgeSelfAndConfiguredGroup(t *testing.T) {
+func TestTelegramNudgeConfiguredGroupReplacesPersonal(t *testing.T) {
 	self, group := 1, int64(-100123)
 	chore := choreDueTomorrow()
 	chore.CreatedBy = 1
@@ -20,10 +20,10 @@ func TestTelegramNudgeSelfAndConfiguredGroup(t *testing.T) {
 	members := []*cModel.UserCircleDetail{member(1, true, nModel.NotificationPlatformTelegram, "123")}
 	originalDue := *chore.NextDueDate
 	got, err := BuildTelegramNudge(chore, from, members, false, "please [check] this_task")
-	if err != nil || len(got) != 2 {
-		t.Fatalf("want personal and group deliveries, got %d, %v", len(got), err)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("want only group delivery, got %d, %v", len(got), err)
 	}
-	if got[0].TargetID != "123" || got[1].TargetID != "-100123" {
+	if got[0].TargetID != "-100123" {
 		t.Fatal("wrong destinations")
 	}
 	if !strings.Contains(got[0].Text, `\[check]`) || !strings.Contains(got[0].Text, `this\_task`) {
@@ -78,5 +78,21 @@ func TestTelegramNudgeDeduplicatesGroupAndReportsMissingTargets(t *testing.T) {
 	members[0].NotificationType = nModel.NotificationPlatformNone
 	if _, err = BuildTelegramNudge(chore, from, members, false, ""); err == nil {
 		t.Fatal("missing recipients returned success")
+	}
+}
+
+func TestTelegramNudgeGroupDoesNotRequirePersonalSettings(t *testing.T) {
+	group := int64(-100123)
+	chore := choreDueTomorrow()
+	chore.CreatedBy = 1
+	chore.NotificationMetadataV2.CircleGroup = true
+	chore.NotificationMetadataV2.CircleGroupID = &group
+	from := &uModel.UserDetails{User: uModel.User{ID: 1}}
+	members := []*cModel.UserCircleDetail{member(1, true, nModel.NotificationPlatformNone, "")}
+	for _, all := range []bool{false, true} {
+		got, err := BuildTelegramNudge(chore, from, members, all, "")
+		if err != nil || len(got) != 1 || got[0].TargetID != "-100123" {
+			t.Fatalf("group only: %+v, %v", got, err)
+		}
 	}
 }

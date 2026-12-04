@@ -41,15 +41,15 @@ func BuildTelegramNudge(chore *chModel.Chore, from *uModel.UserDetails, members 
 		seen[target] = true
 		notifications = append(notifications, &nModel.NotificationDetails{Notification: nModel.Notification{ChoreID: chore.ID, CircleID: chore.CircleID, UserID: userID, TargetID: target, TypeID: nModel.NotificationPlatformTelegram, Text: text}})
 	}
-	for _, member := range notifiableMembers(members) {
-		if member.NotificationType != nModel.NotificationPlatformTelegram || (!anyone && !targets[member.UserID]) || !canReceiveChore(chore, member.UserID, members) {
-			continue
+	if group := chore.TelegramGroupTarget(); group != nil {
+		appendTarget(from.ID, fmt.Sprint(*group))
+	} else {
+		for _, member := range notifiableMembers(members) {
+			if member.NotificationType != nModel.NotificationPlatformTelegram || (!anyone && !targets[member.UserID]) || !canReceiveChore(chore, member.UserID, members) {
+				continue
+			}
+			appendTarget(member.UserID, member.TargetID)
 		}
-		appendTarget(member.UserID, member.TargetID)
-	}
-	// A private task or project must never fan out to a shared chat.
-	if !chore.IsPrivate && (chore.Project == nil || !chore.Project.IsPrivate) && chore.NotificationMetadataV2 != nil && chore.NotificationMetadataV2.CircleGroup && chore.NotificationMetadataV2.CircleGroupID != nil && *chore.NotificationMetadataV2.CircleGroupID < 0 {
-		appendTarget(from.ID, fmt.Sprint(*chore.NotificationMetadataV2.CircleGroupID))
 	}
 	if len(notifications) == 0 {
 		return nil, errors.New("Task has no configured Telegram recipients")

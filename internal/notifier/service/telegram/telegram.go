@@ -41,16 +41,10 @@ func (tn *TelegramNotifier) SendChoreCompletion(c context.Context, chore *chMode
 	}
 
 	targets := []int64{}
-	if user.ChatID != 0 {
+	if group := chore.TelegramGroupTarget(); group != nil {
+		targets = append(targets, *group)
+	} else if user.ChatID != 0 {
 		targets = append(targets, user.ChatID)
-	}
-	if chore.NotificationMetadataV2.CircleGroup && chore.NotificationMetadataV2.CircleGroupID != nil {
-		// attempt to parse it:
-
-		if *chore.NotificationMetadataV2.CircleGroupID != 0 {
-			targets = append(targets, *chore.NotificationMetadataV2.CircleGroupID)
-		}
-
 	}
 
 	text := message(tn.language, "completed", escapeName(chore.Name), escapeName(user.DisplayName))

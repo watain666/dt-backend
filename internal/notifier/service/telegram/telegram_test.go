@@ -149,7 +149,7 @@ func TestTelegramEscapesNamesAndSupportsPersistedEvents(t *testing.T) {
 	}
 }
 
-func TestTelegramCompletionUsesBotLanguageAndKeepsTargets(t *testing.T) {
+func TestTelegramCompletionUsesBotLanguageAndGroupOnly(t *testing.T) {
 	for _, test := range []struct{ language, want string }{
 		{"zh-TW", "🎉 *倒垃圾* 已完成！謝謝你，小明！🌟"},
 		{"en", "🎉 *倒垃圾* is completed! Great job, 小明! 🌟"},
@@ -160,15 +160,25 @@ func TestTelegramCompletionUsesBotLanguageAndKeepsTargets(t *testing.T) {
 			chore := &chModel.Chore{Name: "倒垃圾", NotificationMetadataV2: &chModel.NotificationMetadata{CircleGroup: true, CircleGroupID: &group}}
 			user := &uModel.User{DisplayName: "小明", ChatID: 1234}
 			bot.SendChoreCompletion(context.Background(), chore, user)
-			if len(*delivered) != 2 {
+			if len(*delivered) != 1 {
 				t.Fatalf("got %d targets", len(*delivered))
 			}
-			for i, target := range []string{"1234", "-100123"} {
+			for i, target := range []string{"-100123"} {
 				if (*delivered)[i] != (sentMessage{test.want, target, "Markdown"}) {
 					t.Fatalf("unexpected message: %+v", (*delivered)[i])
 				}
 			}
 		})
+	}
+}
+
+func TestTelegramCompletionPrivateTaskStaysPersonal(t *testing.T) {
+	bot, delivered := captureBot(t, "zh-TW")
+	group := int64(-100123)
+	chore := &chModel.Chore{Name: "私人任務", IsPrivate: true, NotificationMetadataV2: &chModel.NotificationMetadata{CircleGroup: true, CircleGroupID: &group}}
+	bot.SendChoreCompletion(context.Background(), chore, &uModel.User{DisplayName: "小明", ChatID: 1234})
+	if len(*delivered) != 1 || (*delivered)[0].target != "1234" {
+		t.Fatalf("private completion must stay personal: %+v", *delivered)
 	}
 }
 

@@ -42,7 +42,7 @@ func (n *NotificationPlanner) GenerateNotifications(c context.Context, chore *ch
 
 	n.nRepo.DeleteAllChoreNotifications(chore.ID)
 	notifications := make([]*nModel.Notification, 0)
-	if !chore.Notification || chore.FrequencyType == "trigger" {
+	if !chore.Notification || chore.FrequencyType == "trigger" || chore.NotificationMetadataV2 == nil {
 
 		return true
 	}
@@ -51,7 +51,19 @@ func (n *NotificationPlanner) GenerateNotifications(c context.Context, chore *ch
 		return true
 	}
 
-	if len(chore.NotificationMetadataV2.Templates) > 0 {
+	if group := chore.TelegramGroupTarget(); group != nil {
+		// Shared delivery replaces individual delivery and does not depend on a
+		// member having configured their own Telegram (or another platform).
+		for _, member := range circleMembers {
+			if !member.IsActive || !canReceiveChore(chore, member.UserID, circleMembers) {
+				continue
+			}
+			recipient := *member
+			recipient.NotificationType = nModel.NotificationPlatformTelegram
+			notifications = append(notifications, generateNotificationsFromTemplate(chore, &recipient, assignedUser, group)...)
+			break
+		}
+	} else if len(chore.NotificationMetadataV2.Templates) > 0 {
 		if assignedUser != nil && canReceiveChore(chore, assignedUser.UserID, circleMembers) {
 			notifications = append(notifications, generateNotificationsFromTemplate(chore, assignedUser, assignedUser, nil)...)
 		} else if assignedUser == nil {
@@ -62,10 +74,6 @@ func (n *NotificationPlanner) GenerateNotifications(c context.Context, chore *ch
 				notifications = append(notifications, generateNotificationsFromTemplate(chore, member, nil, nil)...)
 			}
 		}
-	}
-
-	if chore.NotificationMetadataV2.CircleGroup && assignedUser != nil && canReceiveChore(chore, assignedUser.UserID, circleMembers) {
-		notifications = append(notifications, generateNotificationsFromTemplate(chore, assignedUser, assignedUser, chore.NotificationMetadataV2.CircleGroupID)...)
 	}
 
 	log.Debug("Generated notifications", "count", len(notifications))
