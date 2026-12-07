@@ -15,7 +15,7 @@ import (
 // Telegram nudges are explicit one-off messages, including to the sender's own
 // configured target. They do not create, delete, or reschedule reminders.
 func BuildTelegramNudge(chore *chModel.Chore, from *uModel.UserDetails, members []*cModel.UserCircleDetail, allAssignees bool, message string) ([]*nModel.NotificationDetails, error) {
-	if !canReceiveChore(chore, from.ID, members) {
+	if !CanReceiveChore(chore, from.ID, members) {
 		return nil, errors.New("Chore not found")
 	}
 	targets := make(map[int]bool)
@@ -45,7 +45,7 @@ func BuildTelegramNudge(chore *chModel.Chore, from *uModel.UserDetails, members 
 		appendTarget(from.ID, fmt.Sprint(*group))
 	} else {
 		for _, member := range notifiableMembers(members) {
-			if member.NotificationType != nModel.NotificationPlatformTelegram || (!anyone && !targets[member.UserID]) || !canReceiveChore(chore, member.UserID, members) {
+			if member.NotificationType != nModel.NotificationPlatformTelegram || (!anyone && !targets[member.UserID]) || !CanReceiveChore(chore, member.UserID, members) {
 				continue
 			}
 			appendTarget(member.UserID, member.TargetID)

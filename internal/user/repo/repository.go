@@ -2,8 +2,12 @@ package user
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"donetick.com/core/config"
@@ -65,13 +69,96 @@ func (r *UserRepository) GetAllUsers(c context.Context, circleID int) ([]*uModel
 	return users, nil
 }
 
-func (r *UserRepository) GetAllUsersForSystemOnly(c context.Context) ([]*uModel.User, error) {
-	var users []*uModel.User
-	if err := r.db.WithContext(c).Find(&users).Error; err != nil {
+// GetAllUserDigestSettings returns the narrow user/preference projection used
+// during digest generation. Users without a saved preference receive the same
+// defaults as DefaultNotificationPreference.
+//
+// Both digest types are plus-only, so non-plus members are filtered out in the
+// WHERE rather than returned for the caller to skip -- which also covers a
+// subscription that lapsed after the profile was saved. Every row therefore
+// belongs to a plus member, hence the plain NotificationProfileDefault below.
+func (r *UserRepository) GetAllUserDigestSettings(c context.Context) ([]uModel.UserDigestSettings, error) {
+	var users []uModel.UserDigestSettings
+	plusExpr, plusArgs := r.plusMemberSQL("u")
+	err := r.db.WithContext(c).
+		Table("users AS u").
+		Select(
+			"u.id, u.timezone, "+
+				"COALESCE(p.profile, ?) AS profile, "+
+				"COALESCE(p.overrides, '{}') AS overrides, "+
+				"COALESCE(p.digest_hour, ?) AS digest_hour",
+			uModel.NotificationProfileDefault,
+			uModel.DefaultDigestHour,
+		).
+		Joins("LEFT JOIN user_notification_preferences AS p ON p.user_id = u.id").
+		Where(plusExpr, plusArgs...).
+		Scan(&users).Error
+	if err != nil {
 		return nil, err
 	}
 	return users, nil
 }
+
+// plusMemberSQL returns a SQL predicate (and bind args) matching rows of the
+// users table aliased as alias whose owner holds an active plus subscription.
+//
+// Self-hosted is unconditionally plus: the subscription columns are never
+// populated there, and GetUserByUsername synthesizes one in Go instead. Child
+// accounts are false, matching uModel.User.IsPlusMember -- this gate must not
+// be looser than the one the HTTP handlers apply.
+func (r *UserRepository) plusMemberSQL(alias string) (string, []interface{}) {
+	if !r.isDonetickDotCom {
+		return "TRUE", nil
+	}
+	expr := fmt.Sprintf(
+		"(%[1]s.expiration > ? AND (%[1]s.user_type <> ? OR %[1]s.parent_user_id IS NULL))",
+		alias,
+	)
+	return expr, []interface{}{time.Now().UTC(), uModel.UserTypeChild}
+}
+
+// IsPlusMember reports whether userID holds an active plus subscription,
+// resolved from the database so callers that only have an ID (notification
+// planning, digests) can gate on it. A missing user is not plus.
+func (r *UserRepository) IsPlusMember(c context.Context, userID int) (bool, error) {
+	plus, err := r.PlusMembers(c, []int{userID})
+	if err != nil {
+		return false, err
+	}
+	return plus[userID], nil
+}
+
+// PlusMembers resolves plus status for several users at once, returning an
+// entry for every requested ID.
+func (r *UserRepository) PlusMembers(c context.Context, userIDs []int) (map[int]bool, error) {
+	out := make(map[int]bool, len(userIDs))
+	if len(userIDs) == 0 {
+		return out, nil
+	}
+	// Self-hosted: everyone is plus, so skip the lookup entirely rather than
+	// let a user row we can't see downgrade them.
+	for _, id := range userIDs {
+		out[id] = !r.isDonetickDotCom
+	}
+	if !r.isDonetickDotCom {
+		return out, nil
+	}
+
+	plusExpr, plusArgs := r.plusMemberSQL("users")
+	var plusIDs []int
+	if err := r.db.WithContext(c).
+		Table("users").
+		Where("id IN ?", userIDs).
+		Where(plusExpr, plusArgs...).
+		Pluck("id", &plusIDs).Error; err != nil {
+		return nil, err
+	}
+	for _, id := range plusIDs {
+		out[id] = true
+	}
+	return out, nil
+}
+
 func (r *UserRepository) CreateUser(c context.Context, user *uModel.User) (*uModel.User, error) {
 	if err := r.db.WithContext(c).Create(user).Error; err != nil {
 		return nil, err
@@ -219,24 +306,47 @@ func (r *UserRepository) UpdatePasswordByToken(ctx context.Context, email string
 	return nil
 }
 
-func (r *UserRepository) StoreAPIToken(c context.Context, userID int, name string, tokenCode string) (*uModel.APIToken, error) {
-	token := &uModel.APIToken{
+func (r *UserRepository) StoreAPIToken(c context.Context, userID int, name string, tokenBody string, tokenPrefix string, options ...APITokenOptions) (*uModel.APIToken, error) {
+	fullToken := uModel.BuildFullToken(tokenPrefix, tokenBody)
+
+	hashHex := hashAPIToken(fullToken)
+
+	if len(tokenBody) < 4 {
+		return nil, errors.New("token body too short to derive a suffix")
+	}
+	suffix := tokenBody[len(tokenBody)-4:]
+
+	apiToken := &uModel.APIToken{
 		UserID:    userID,
 		Name:      name,
-		Token:     tokenCode,
+		Token:     hashHex,
+		Prefix:    &tokenPrefix,
+		Suffix:    &suffix,
 		CreatedAt: time.Now().UTC(),
 	}
+	if len(options) > 0 {
+		apiToken.Scopes = options[0].Scopes
+		apiToken.ExpiresAt = options[0].ExpiresAt
+		apiToken.CircleID = options[0].CircleID
+	}
 	if err := r.db.WithContext(c).Model(&uModel.APIToken{}).Save(
-		token).Error; err != nil {
+		apiToken).Error; err != nil {
 		return nil, err
 
 	}
-	return token, nil
+	return apiToken, nil
 }
 
 func (r *UserRepository) GetUserByToken(c context.Context, token string) (*uModel.UserDetails, error) {
+	if _, err := r.GetAPIToken(c, token); err != nil {
+		return nil, err
+	}
 	var user *uModel.UserDetails
 	now := time.Now().UTC()
+
+	if strings.HasPrefix(token, uModel.APITokenPrefix) {
+		token = hashAPIToken(token)
+	}
 
 	if r.isDonetickDotCom {
 		if err := r.db.WithContext(c).Table("users u").Select("u.*, s.status as subscription, s.expires_at as expiration, c.webhook_url as webhook_url").Joins("left join api_tokens at on at.user_id = u.id").Joins("left join subscriptions s on s.circle_id = u.circle_id AND s.status = 'active' AND (s.expires_at IS NULL OR s.expires_at > ?)", now).Joins("left join circles c on c.id = u.circle_id").Where("at.token = ?", token).First(&user).Error; err != nil {
@@ -256,6 +366,12 @@ func (r *UserRepository) GetUserByToken(c context.Context, token string) (*uMode
 	return user, nil
 }
 
+// Hashes a full raw token for storage (on creation) and lookup comparison (on verification)
+func hashAPIToken(rawToken string) string {
+	hashBytes := sha256.Sum256([]byte(rawToken))
+	return hex.EncodeToString(hashBytes[:])
+}
+
 func (r *UserRepository) GetAllUserTokens(c context.Context, userID int) ([]*uModel.APIToken, error) {
 	var tokens []*uModel.APIToken
 	if err := r.db.WithContext(c).Where("user_id = ?", userID).Find(&tokens).Error; err != nil {
@@ -265,7 +381,7 @@ func (r *UserRepository) GetAllUserTokens(c context.Context, userID int) ([]*uMo
 }
 
 func (r *UserRepository) DeleteAPIToken(c context.Context, userID int, tokenID string) error {
-	return r.db.WithContext(c).Where("id = ? AND user_id = ?", tokenID, userID).Delete(&uModel.APIToken{}).Error
+	return r.db.WithContext(c).Model(&uModel.APIToken{}).Where("id = ? AND user_id = ?", tokenID, userID).Update("revoked_at", time.Now().UTC()).Error
 }
 
 func (r *UserRepository) UpdateNotificationTarget(c context.Context, userID int, targetID string, targetType nModel.NotificationPlatform) error {
@@ -284,6 +400,68 @@ func (r *UserRepository) DeleteNotificationTarget(c context.Context, userID int)
 func (r *UserRepository) UpdateNotificationTargetForAllNotifications(c context.Context, userID int, targetID string, targetType nModel.NotificationPlatform) error {
 	return r.db.WithContext(c).Model(&nModel.Notification{}).Where("user_id = ?", userID).Update("target_id", targetID).Update("type", targetType).Error
 }
+
+// GetNotificationPreference returns userID's saved preference, or the
+// tier-appropriate default (not persisted) when the user never configured one.
+// IsPlus is always populated, since it gates the plus-only event types.
+func (r *UserRepository) GetNotificationPreference(c context.Context, userID int) (*uModel.UserNotificationPreference, error) {
+	isPlus, err := r.IsPlusMember(c, userID)
+	if err != nil {
+		return nil, err
+	}
+
+	var pref uModel.UserNotificationPreference
+	err = r.db.WithContext(c).Where("user_id = ?", userID).First(&pref).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return uModel.DefaultNotificationPreference(userID, isPlus), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	pref.IsPlus = isPlus
+	return &pref, nil
+}
+
+// GetNotificationPreferences batch-loads preferences for userIDs, filling in
+// the tier-appropriate default for any user with no saved row so callers
+// always get one entry per requested ID.
+func (r *UserRepository) GetNotificationPreferences(c context.Context, userIDs []int) (map[int]*uModel.UserNotificationPreference, error) {
+	out := make(map[int]*uModel.UserNotificationPreference, len(userIDs))
+	if len(userIDs) == 0 {
+		return out, nil
+	}
+	plus, err := r.PlusMembers(c, userIDs)
+	if err != nil {
+		return nil, err
+	}
+	var prefs []*uModel.UserNotificationPreference
+	if err := r.db.WithContext(c).Where("user_id IN ?", userIDs).Find(&prefs).Error; err != nil {
+		return nil, err
+	}
+	for _, p := range prefs {
+		p.IsPlus = plus[p.UserID]
+		out[p.UserID] = p
+	}
+	for _, id := range userIDs {
+		if _, ok := out[id]; !ok {
+			out[id] = uModel.DefaultNotificationPreference(id, plus[id])
+		}
+	}
+	return out, nil
+}
+
+// UpsertNotificationPreference saves userID's profile + overrides, replacing
+// any previous preference row. Callers must set Profile and DigestHour
+// explicitly; neither falls back to a column default (see
+// UserNotificationPreference).
+func (r *UserRepository) UpsertNotificationPreference(c context.Context, pref *uModel.UserNotificationPreference) error {
+	pref.UpdatedAt = time.Now().UTC()
+	if pref.Profile == "" {
+		pref.Profile = uModel.DefaultProfileFor(pref.IsPlus)
+	}
+	return r.db.WithContext(c).Save(pref).Error
+}
+
 func (r *UserRepository) UpdatePasswordByUserId(c context.Context, userID int, password string) error {
 	return r.db.WithContext(c).Model(&uModel.User{}).Where("id = ?", userID).Update("password", password).Error
 }

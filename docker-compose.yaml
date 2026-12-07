@@ -1,24 +1,49 @@
-# This compose file is used for the hosted version of Donetick.
-# For self-hosting instructions, refer to the README
-# (https://github.com/donetick/donetick/blob/main/README.md).
----
+name: donetick
+
 services:
-  app:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: donetick-core
+  donetick:
+    image: donetick-selfhosted:local
+    # Build this image with ./scripts/build-selfhosted.sh before starting.
+    container_name: donetick
     restart: unless-stopped
-
-    volumes:
-      # sqlite database:
-      - ./data:/usr/src/app/data
-
     ports:
-      - "8085:8000"
+      - "127.0.0.1:2021:2021"
+    volumes:
+      - ./data:/donetick-data
+      - ./config/selfhosted.yaml:/config/selfhosted.yaml:ro
     environment:
-      - DT_ENV=prod
-    hostname: donetick-core
-    command: ["/donetick-core"]  # Command to execute your binary inside the container
-networks:
-  default:
+      DT_ENV: selfhosted
+      DT_SQLITE_PATH: /donetick-data/donetick.db
+      DT_JWT_SECRET: ${DT_JWT_SECRET:?Set DT_JWT_SECRET in .env}
+      DT_TELEGRAM_TOKEN: ${DT_TELEGRAM_TOKEN:-}
+      TZ: Asia/Taipei
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:2021/health"]
+      start_period: 60s
+      timeout: 5s
+      interval: 30s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  cloudflared:
+    image: cloudflare/cloudflared:2026.10.5
+    restart: unless-stopped
+    command: ["tunnel", "--no-autoupdate", "run", "--token-file", "/run/secrets/cloudflare_tunnel_token"]
+    secrets:
+      - cloudflare_tunnel_token
+    depends_on:
+      donetick:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+secrets:
+  cloudflare_tunnel_token:
+    file: ./.secrets/cloudflare_tunnel_token

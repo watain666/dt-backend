@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"testing"
 	"time"
+	_ "time/tzdata"
 
 	chModel "donetick.com/core/internal/chore/model"
 )
@@ -660,5 +661,296 @@ func TestScheduleNextDueDateWeekPatterns(t *testing.T) {
 				t.Errorf("scheduleNextDueDate() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+// --- DST regression tests -------------------------------------------------
+//
+// Europe/Berlin switches CEST -> CET on 2026-10-25 and CET -> CEST on
+// 2026-03-29. A chore configured for a given local time of day must keep
+// that local time across both transitions.
+//
+// Note on constructing these cases: frequencyMetadata.Time must carry the
+// offset that was in effect when the chore was created, not the offset of
+// the base date. Deriving Time from the base date hides the bug, because
+// the UTC hour then happens to match.
+
+func TestScheduleNextDueDateDSTAutumnDaily(t *testing.T) {
+	berlin := mustLoadBerlin(t)
+
+	// Created in summer: 06:45 CEST == 04:45 UTC
+	createdAt := time.Date(2026, 7, 1, 6, 45, 0, 0, berlin)
+	// Last due the day before the transition
+	lastDue := time.Date(2026, 10, 24, 6, 45, 0, 0, berlin)
+
+	chore := chModel.Chore{
+		FrequencyType: chModel.FrequencyTypeDaily,
+		Frequency:     1,
+		NextDueDate:   timePtr(lastDue),
+		FrequencyMetadataV2: &chModel.FrequencyMetadata{
+			Time:     createdAt.Format(time.RFC3339),
+			Timezone: "Europe/Berlin",
+		},
+	}
+
+	got, err := scheduleNextDueDate(context.Background(), &chore, lastDue)
+	if err != nil {
+		t.Fatalf("scheduleNextDueDate() error = %v", err)
+	}
+	assertLocalTime(t, got, berlin, 2026, 10, 25, 6, 45)
+}
+
+func TestScheduleNextDueDateDSTAutumnDaysOfWeek(t *testing.T) {
+	berlin := mustLoadBerlin(t)
+
+	createdAt := time.Date(2026, 7, 1, 6, 45, 0, 0, berlin)
+	// Monday after the transition; the next occurrence is the one that drifts
+	lastDue := time.Date(2026, 10, 26, 6, 45, 0, 0, berlin)
+	monday := "monday"
+
+	chore := chModel.Chore{
+		FrequencyType: chModel.FrequencyTypeDayOfTheWeek,
+		Frequency:     1,
+		NextDueDate:   timePtr(lastDue),
+		FrequencyMetadataV2: &chModel.FrequencyMetadata{
+			Days:     []*string{&monday},
+			Time:     createdAt.Format(time.RFC3339),
+			Timezone: "Europe/Berlin",
+		},
+	}
+
+	got, err := scheduleNextDueDate(context.Background(), &chore, lastDue)
+	if err != nil {
+		t.Fatalf("scheduleNextDueDate() error = %v", err)
+	}
+	assertLocalTime(t, got, berlin, 2026, 11, 2, 6, 45)
+}
+
+func TestScheduleNextDueDateDSTSpringInterval(t *testing.T) {
+	berlin := mustLoadBerlin(t)
+
+	// Created in winter: 06:45 CET == 05:45 UTC
+	createdAt := time.Date(2026, 1, 15, 6, 45, 0, 0, berlin)
+	lastDue := time.Date(2026, 3, 27, 6, 45, 0, 0, berlin)
+	unit := "days"
+
+	chore := chModel.Chore{
+		FrequencyType: chModel.FrequencyTypeInterval,
+		Frequency:     3,
+		NextDueDate:   timePtr(lastDue),
+		FrequencyMetadataV2: &chModel.FrequencyMetadata{
+			Unit:     &unit,
+			Time:     createdAt.Format(time.RFC3339),
+			Timezone: "Europe/Berlin",
+		},
+	}
+
+	got, err := scheduleNextDueDate(context.Background(), &chore, lastDue)
+	if err != nil {
+		t.Fatalf("scheduleNextDueDate() error = %v", err)
+	}
+	// 27.03. + 3 days = 30.03., after the CET -> CEST transition
+	assertLocalTime(t, got, berlin, 2026, 3, 30, 6, 45)
+}
+
+// TestScheduleNextDueDateRollingDayOfMonthKeepsLocalTime covers the rolling
+// branch of day_of_the_month, which replaces baseDate with the stored due
+// date. Reading that back in UTC and re-labeling its hour in the chore's
+// location shifts the chore by the UTC offset, independent of any DST
+// transition.
+func TestScheduleNextDueDateRollingDayOfMonthKeepsLocalTime(t *testing.T) {
+	berlin := mustLoadBerlin(t)
+
+	createdAt := time.Date(2026, 1, 15, 6, 45, 0, 0, berlin)
+	lastDue := time.Date(2026, 1, 15, 6, 45, 0, 0, berlin)
+	// completed before the due date, so the rolling branch takes effect
+	completed := time.Date(2026, 1, 13, 18, 0, 0, 0, berlin)
+
+	jan := "January"
+	feb := "February"
+
+	chore := chModel.Chore{
+		FrequencyType: chModel.FrequencyTypeDayOfTheMonth,
+		Frequency:     15,
+		IsRolling:     true,
+		NextDueDate:   timePtr(lastDue),
+		FrequencyMetadataV2: &chModel.FrequencyMetadata{
+			Months:   []*string{&jan, &feb},
+			Time:     createdAt.Format(time.RFC3339),
+			Timezone: "Europe/Berlin",
+		},
+	}
+
+	got, err := scheduleNextDueDate(context.Background(), &chore, completed)
+	if err != nil {
+		t.Fatalf("scheduleNextDueDate() error = %v", err)
+	}
+	assertLocalTime(t, got, berlin, 2026, 2, 15, 6, 45)
+}
+
+// TestScheduleNextDueDateDayOfMonthAdvancesWhenUTCMonthDiffers covers a stored
+// due date whose month in UTC differs from its month in the chore's timezone.
+// The next occurrence must still land in the following month instead of
+// repeating the same due date.
+func TestScheduleNextDueDateDayOfMonthAdvancesWhenUTCMonthDiffers(t *testing.T) {
+	allMonths := []*string{
+		jsonPtr("January"), jsonPtr("February"), jsonPtr("March"), jsonPtr("April"),
+		jsonPtr("May"), jsonPtr("June"), jsonPtr("July"), jsonPtr("August"),
+		jsonPtr("September"), jsonPtr("October"), jsonPtr("November"), jsonPtr("December"),
+	}
+
+	tests := []struct {
+		name     string
+		timezone string
+		day      int
+		due      [5]int
+		want     [5]int
+	}{
+		{
+			name:     "east of UTC, early on the 1st",
+			timezone: "Europe/Berlin",
+			day:      1,
+			due:      [5]int{2026, 1, 1, 0, 30},
+			want:     [5]int{2026, 2, 1, 0, 30},
+		},
+		{
+			name:     "west of UTC, late on the last day",
+			timezone: "America/New_York",
+			day:      31,
+			due:      [5]int{2026, 1, 31, 23, 0},
+			want:     [5]int{2026, 2, 28, 23, 0},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			loc, err := time.LoadLocation(tt.timezone)
+			if err != nil {
+				t.Fatalf("loading %s failed despite embedded tzdata: %v", tt.timezone, err)
+			}
+			due := time.Date(tt.due[0], time.Month(tt.due[1]), tt.due[2], tt.due[3], tt.due[4], 0, 0, loc)
+
+			chore := chModel.Chore{
+				FrequencyType: chModel.FrequencyTypeDayOfTheMonth,
+				Frequency:     tt.day,
+				NextDueDate:   timePtr(due.UTC()),
+				FrequencyMetadataV2: &chModel.FrequencyMetadata{
+					Months:   allMonths,
+					Time:     due.Format(time.RFC3339),
+					Timezone: tt.timezone,
+				},
+			}
+
+			got, err := scheduleNextDueDate(context.Background(), &chore, due)
+			if err != nil {
+				t.Fatalf("scheduleNextDueDate() error = %v", err)
+			}
+			assertLocalTime(t, got, loc, tt.want[0], time.Month(tt.want[1]), tt.want[2], tt.want[3], tt.want[4])
+		})
+	}
+}
+
+// TestScheduleNextDueDateWithoutTimezoneUnchanged guards the backwards
+// compatible path: without a configured timezone the scheduler must behave
+// exactly as before, i.e. purely in UTC.
+func TestScheduleNextDueDateWithoutTimezoneUnchanged(t *testing.T) {
+	lastDue := time.Date(2026, 10, 19, 8, 30, 0, 0, time.UTC)
+	monday := "monday"
+
+	chore := chModel.Chore{
+		FrequencyType: chModel.FrequencyTypeDayOfTheWeek,
+		Frequency:     1,
+		NextDueDate:   timePtr(lastDue),
+		FrequencyMetadataV2: &chModel.FrequencyMetadata{
+			Days: []*string{&monday},
+			Time: lastDue.Format(time.RFC3339),
+			// no Timezone on purpose
+		},
+	}
+
+	got, err := scheduleNextDueDate(context.Background(), &chore, lastDue)
+	if err != nil {
+		t.Fatalf("scheduleNextDueDate() error = %v", err)
+	}
+	want := time.Date(2026, 10, 26, 8, 30, 0, 0, time.UTC)
+	if !got.Equal(want) {
+		t.Errorf("scheduleNextDueDate() = %v, want %v", got.UTC(), want)
+	}
+}
+
+// TestScheduleNextDueDateInvalidTimezoneFallsBackToUTC ensures a bad
+// timezone string does not break scheduling.
+func TestScheduleNextDueDateInvalidTimezoneFallsBackToUTC(t *testing.T) {
+	lastDue := time.Date(2026, 10, 19, 8, 30, 0, 0, time.UTC)
+	monday := "monday"
+
+	chore := chModel.Chore{
+		FrequencyType: chModel.FrequencyTypeDayOfTheWeek,
+		Frequency:     1,
+		NextDueDate:   timePtr(lastDue),
+		FrequencyMetadataV2: &chModel.FrequencyMetadata{
+			Days:     []*string{&monday},
+			Time:     lastDue.Format(time.RFC3339),
+			Timezone: "Not/AZone",
+		},
+	}
+
+	got, err := scheduleNextDueDate(context.Background(), &chore, lastDue)
+	if err != nil {
+		t.Fatalf("scheduleNextDueDate() error = %v", err)
+	}
+	want := time.Date(2026, 10, 26, 8, 30, 0, 0, time.UTC)
+	if !got.Equal(want) {
+		t.Errorf("scheduleNextDueDate() = %v, want %v", got.UTC(), want)
+	}
+}
+
+// TestFirstDueDateOnSelectedWeekdayUsesLocation checks that the selected
+// weekday is matched in the location the caller resolved for the chore.
+func TestFirstDueDateOnSelectedWeekdayUsesLocation(t *testing.T) {
+	tokyo, err := time.LoadLocation("Asia/Tokyo")
+	if err != nil {
+		t.Fatalf("loading Asia/Tokyo failed despite embedded tzdata: %v", err)
+	}
+	due := time.Date(2026, 9, 18, 15, 0, 0, 0, time.UTC) // Fri in UTC, Sat 00:00 in Tokyo
+	days := []*string{jsonPtr("saturday")}
+
+	tests := []struct {
+		name string
+		loc  *time.Location
+		want time.Time
+	}{
+		{name: "already saturday in tokyo", loc: tokyo, want: due},
+		{name: "friday in utc moves to saturday", loc: time.UTC, want: due.AddDate(0, 0, 1)},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := firstDueDateOnSelectedWeekday(due, days, test.loc)
+			if !got.Equal(test.want) || got.Location() != time.UTC {
+				t.Errorf("firstDueDateOnSelectedWeekday() = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
+func mustLoadBerlin(t *testing.T) *time.Location {
+	t.Helper()
+	loc, err := time.LoadLocation("Europe/Berlin")
+	if err != nil {
+		t.Fatalf("loading Europe/Berlin failed despite embedded tzdata: %v", err)
+	}
+	return loc
+}
+
+func assertLocalTime(t *testing.T, got *time.Time, loc *time.Location,
+	year int, month time.Month, day, hour, minute int) {
+	t.Helper()
+	if got == nil {
+		t.Fatalf("scheduleNextDueDate() returned nil")
+	}
+	want := time.Date(year, month, day, hour, minute, 0, 0, loc)
+	if !got.Equal(want) {
+		t.Errorf("scheduleNextDueDate() = %v (local %v), want %v (local %v)",
+			got.UTC(), got.In(loc), want.UTC(), want)
 	}
 }

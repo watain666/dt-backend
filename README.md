@@ -70,15 +70,17 @@ Donetick is an open-source, user-friendly app designed to help you organize task
 ### Developer & API Features
 **REST API**: Full access to Donetick’s features through a REST API, great for custom automations and integrations. (For external use, we recommend using the eAPI, which offers limited access intended for long-lived access tokens.)
 
+Reward and redemption endpoints under `/api/v1/rewards` accept either a JWT or an API token in the `secretkey` header. API tokens act as their owner: members can request rewards for themselves and view their own redemption history; admins and managers can also manage rewards and approve or reject redemptions within their circle.
+
 **Webhook System**: Connect Donetick to external systems using flexible webhook support good for custom notification flows or automations.
+
+**MCP Server**: Let AI assistants manage your tasks through a built-in [Model Context Protocol](https://modelcontextprotocol.io) server. It works through the REST API, with the same access tokens and permissions. See [MCP Server](#mcp-server).
 
 ---
 
 ## Quick Start
 > [!NOTE]
-> Before running the application, ensure you have a valid `selfhosted.yaml` configuration file. 
-> If you don't have one, create a `selfhosted.yaml` file based on the example provided [here](https://github.com/donetick/donetick/blob/main/config/selfhosted.yaml).
-> Place the `selfhosted.yaml` file in the `/config` directory within your application's root directory 
+> On first startup with `DT_ENV=selfhosted`, Donetick automatically generates a `config/selfhosted.yaml` from [this template](https://github.com/donetick/donetick/blob/main/config/selfhosted.yaml.example) with a random JWT secret. To customize settings, edit the generated file and restart the application. You can also override any setting via environment variables (e.g. `DT_JWT_SECRET`, `DT_DATABASE_TYPE`).
 
 
 
@@ -95,7 +97,7 @@ Donetick is an open-source, user-friendly app designed to help you organize task
      -p 2021:2021 \
      -e DT_ENV=selfhosted \
      -e DT_SQLITE_PATH=/donetick-data/donetick.db \
-     -e TZ=Etc/UTC \  
+     -e TZ=Etc/UTC \
      --health-cmd "wget --no-verbose --tries=1 --spider http://localhost:2021/api/v1/health || exit 1" \
      --health-start-period 1m \
      --health-timeout 5s \
@@ -191,8 +193,7 @@ services:
    rm -rf ./frontend/dist
    cp -r ../donetick-frontend/dist ./frontend
    ```
-5. Set a valid JWT secret in `config/selfhosted.yaml`. It must be a 32 characters long string.
-6. Run the app locally:
+5. Run the app locally (a `config/selfhosted.yaml` with a secure JWT secret is generated automatically on first startup):
    ```bash
    go run .
    ```
@@ -251,10 +252,64 @@ Group matching is **exact-string and case-sensitive**.
 
 ---
 
+## MCP Server
+
+Donetick includes a [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server, so AI assistants and other MCP clients can read and manage your tasks. Donetick serves it itself at `/mcp`; there is nothing extra to run.
+
+It is off by default. Turn it on with the `DT_MCP_ENABLED=true` environment variable, or in the config file:
+
+```yaml
+mcp:
+  enabled: true
+```
+
+Then give your MCP client the URL `https://<your-donetick-host>/mcp` (Streamable HTTP transport) and a Donetick API token (a long-lived access token) as a bearer token. For example, with Claude Code:
+
+```bash
+claude mcp add --transport http donetick https://<your-donetick-host>/mcp --header "Authorization: Bearer <api token>"
+```
+
+The token can also be sent in the `secretkey` header, as with the rest of the API.
+
+### Tools
+
+| Area | Tools |
+|---|---|
+| Tasks | `list_chores`, `get_chore`, `create_chore`, `update_chore`, `complete_chore`, `skip_chore`, `archive_chore`, `unarchive_chore`, `delete_chore`, `get_chore_history`, `list_recent_activity` |
+| Labels | `list_labels`, `create_label`, `update_label`, `delete_label` |
+| Projects | `list_projects`, `create_project`, `update_project`, `delete_project` |
+| Filters | `list_filters`, `create_filter`, `update_filter`, `delete_filter` |
+| Things | `list_things`, `create_thing`, `update_thing`, `set_thing_state`, `delete_thing` |
+
+### Good to know
+
+- Every tool goes through the REST API (`/api/v1`) as the owner of the token. The API's own permission checks and validation apply, and webhooks and notifications fire as usual.
+- Nothing that manages users, circles or API tokens is available through MCP.
+- The `update_*` tools change only the fields they are given; everything else keeps its current value.
+- A task triggered by a Thing can only be updated by the owner of that Thing.
+- People appear as numeric user ids, the same ids the API uses.
+- Requests sent by web pages (those with an `Origin` header) are refused unless the origin is the Donetick host itself or is listed in `server.cors_allow_origins`.
+- Both the stateless MCP revision (`2026-07-28`) and the earlier handshake-based revisions (`2025-03-26` to `2025-11-25`) are supported. The server keeps no session state.
+
+---
+
 ## Contributing
 Contributions are welcome! If you want to work on something that is not already listed as an open, tagged issue, please open a [Discussion](https://github.com/donetick/donetick/discussions)  or reach out on [Discord](https://discord.gg/yyRDcwd3) first to ensure it aligns with our goals and to avoid any unnecessary effort.
 
 **Please note:** Pull Requests that are submitted without prior discussion or do not address an existing tagged issue will be deprioritized in the review queue.
+
+## Working with API
+
+Swagger can be located at _\<BASEURL\>/swagger/index.html_ .
+In order to re-generate the swagger api endpoints execute this command in the project's folder:
+
+```
+swag init -g ./docs/handler.go
+```
+
+### Installing swagger
+
+Refer to this page: [swaggo/swag](https://github.com/swaggo/swag)
 
 ## Code Formatting and Linting
 
@@ -300,3 +355,18 @@ For ideas or feature requests, please use GitHub Discussions. We also have a Dis
  If you find it helpful, consider supporting us by starring the repository, contributing code, or sharing feedback!  
 
 ---
+
+### Deployment on dtb.tiaui.co
+
+The local deployment uses the Git-tracked custom version in `VERSION`.
+See [the self-hosted build guide](docs/selfhosted-build.md) and
+[versioning rules](VERSIONING.md).
+
+```sh
+./scripts/build-selfhosted.sh
+docker compose up -d --no-build --wait
+```
+
+The runtime config is the existing private `config/selfhosted.yaml`, and `.env`
+supplies the JWT secret and Telegram token. Keep `data/`, `.env`, and `.secrets/`
+private and preserve them when updating this checkout.

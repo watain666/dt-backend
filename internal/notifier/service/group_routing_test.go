@@ -5,16 +5,13 @@ import (
 	"fmt"
 	"testing"
 
-	"donetick.com/core/internal/database"
 	cModel "donetick.com/core/internal/circle/model"
 	cRepo "donetick.com/core/internal/circle/repo"
 	nModel "donetick.com/core/internal/notifier/model"
 	nRepo "donetick.com/core/internal/notifier/repo"
 	pModel "donetick.com/core/internal/project/model"
 	uModel "donetick.com/core/internal/user/model"
-	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 func TestPlannerGroupReplacesPersonal(t *testing.T) {
@@ -31,9 +28,7 @@ func TestPlannerGroupReplacesPersonal(t *testing.T) {
 		{name: "private project stays personal", privateProject: true, want: "123"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-			require.NoError(t, err)
-			require.NoError(t, database.Migration(db))
+			_, db, ur, dr := newDigestTestPlanner(t)
 			require.NoError(t, db.Create(&uModel.User{ID: 1, Username: "one", DisplayName: "One", CircleID: 5}).Error)
 			require.NoError(t, db.Create(&cModel.UserCircle{UserID: 1, CircleID: 5, IsActive: true, Role: "admin"}).Error)
 			platform := nModel.NotificationPlatformTelegram
@@ -57,7 +52,8 @@ func TestPlannerGroupReplacesPersonal(t *testing.T) {
 				chore.ProjectID = &id
 				chore.Project = &pModel.Project{ID: id, CreatedBy: 1, IsPrivate: true}
 			}
-			planner := NewNotificationPlanner(nRepo.NewNotificationRepository(db), cRepo.NewCircleRepository(db))
+			require.NoError(t, db.Omit("Project").Create(chore).Error)
+			planner := NewNotificationPlanner(nRepo.NewNotificationRepository(db), cRepo.NewCircleRepository(db), ur, dr)
 			require.True(t, planner.GenerateNotifications(context.Background(), chore))
 			var got []nModel.Notification
 			require.NoError(t, db.Find(&got).Error)
@@ -66,5 +62,24 @@ func TestPlannerGroupReplacesPersonal(t *testing.T) {
 			require.Equal(t, nModel.NotificationPlatformTelegram, got[0].TypeID)
 			require.True(t, got[0].ScheduledFor.Equal(*chore.NextDueDate))
 		})
+	}
+}
+
+func TestSharedTelegramNotificationIgnoresPersonalPreference(t *testing.T) {
+	pref := &uModel.UserNotificationPreference{Profile: uModel.NotificationProfileCustom,
+		Overrides: uModel.NotificationOverrides{uModel.NotificationEventDue: false}}
+	for _, tc := range []struct {
+		target   string
+		platform nModel.NotificationPlatform
+		want     bool
+	}{
+		{"-100123", nModel.NotificationPlatformTelegram, true},
+		{"123", nModel.NotificationPlatformTelegram, false},
+		{"-100123", nModel.NotificationPlatformPushover, false},
+		{"-invalid", nModel.NotificationPlatformTelegram, false},
+	} {
+		notification := &nModel.Notification{TargetID: tc.target, TypeID: tc.platform,
+			RawEvent: nModel.JSONB{"type": string(EventTypeDue)}}
+		require.Equal(t, tc.want, AllowedNotificationByPreference(pref, notification))
 	}
 }

@@ -23,6 +23,15 @@ const (
 	EventTypeChoreDueDateChanged  EventType = "chore.due_date_changed"
 	EventTypeChoreArchived        EventType = "chore.archived"
 
+	// Project events
+	// EventTypeProjectUpdated tells clients that a project or who can see it changed;
+	// they should refresh their project list and sync. Older clients ignore it.
+	EventTypeProjectUpdated EventType = "project.updated"
+	// EventTypeProjectBoardUpdated tells clients that a project's shared board
+	// (its sections or the section/position of its chores) changed; they should
+	// refetch the board. It carries no board details, same as EventTypeProjectUpdated.
+	EventTypeProjectBoardUpdated EventType = "project.board_updated"
+
 	// Subtask events
 	EventTypeSubtaskUpdated   EventType = "subtask.updated"
 	EventTypeSubtaskCompleted EventType = "subtask.completed"
@@ -208,5 +217,31 @@ func NewErrorEvent(circleID int, code, message string) *Event {
 	return NewEvent(EventTypeError, circleID, &ErrorData{
 		Code:    code,
 		Message: message,
+	})
+}
+
+// ProjectEventData identifies the project that changed. It deliberately carries no
+// project details: recipients that may no longer see the project fetch the list
+// again and only get what they are allowed to see.
+type ProjectEventData struct {
+	ProjectID     int          `json:"projectId"`
+	AccessChanged bool         `json:"accessChanged"`
+	User          *uModel.User `json:"user"`
+}
+
+// NewProjectUpdatedEvent creates a project update event
+func NewProjectUpdatedEvent(circleID, projectID int, accessChanged bool, user *uModel.User) *Event {
+	return NewEvent(EventTypeProjectUpdated, circleID, &ProjectEventData{
+		ProjectID:     projectID,
+		AccessChanged: accessChanged,
+		User:          user,
+	})
+}
+
+// NewProjectBoardUpdatedEvent creates a project board update event.
+func NewProjectBoardUpdatedEvent(circleID, projectID int, user *uModel.User) *Event {
+	return NewEvent(EventTypeProjectBoardUpdated, circleID, &ProjectEventData{
+		ProjectID: projectID,
+		User:      user,
 	})
 }

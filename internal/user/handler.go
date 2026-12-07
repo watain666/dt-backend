@@ -4,9 +4,12 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"html"
 	"net/http"
+	"net/url"
+	"path"
 	"strings"
 	"time"
 
@@ -23,6 +26,7 @@ import (
 	uModel "donetick.com/core/internal/user/model"
 	uRepo "donetick.com/core/internal/user/repo"
 	"donetick.com/core/internal/utils"
+	"donetick.com/core/internal/webhook"
 	"donetick.com/core/logging"
 	jwt "github.com/appleboy/gin-jwt/v2"
 	"github.com/gin-gonic/gin"
@@ -53,6 +57,7 @@ type Handler struct {
 	plusMaxSubaccounts     int
 	oauth2Config           config.OAuth2Config
 	singleCircleInstance   bool
+	webhookPolicy          webhook.Policy
 }
 
 func NewHandler(ur *uRepo.UserRepository, cr *cRepo.CircleRepository,
@@ -82,6 +87,7 @@ func NewHandler(ur *uRepo.UserRepository, cr *cRepo.CircleRepository,
 		plusMaxSubaccounts:     config.FeatureLimits.PlusMaxSubaccounts,
 		oauth2Config:           config.OAuth2Config,
 		singleCircleInstance:   config.SingleCircleInstance,
+		webhookPolicy:          webhook.PolicyFromConfig(config),
 	}
 }
 
@@ -126,6 +132,11 @@ func (h *Handler) signUp(c *gin.Context) {
 		Password    string `json:"password" binding:"required,min=8,max=64"`
 		Email       string `json:"email" binding:"required,email"`
 		DisplayName string `json:"displayName"`
+		// Timezone is the client's IANA zone (e.g. "America/New_York"), sent at
+		// signup so time-of-day features -- digest notifications above all --
+		// work from the first day. Optional: older clients omit it and the user
+		// stays on the UTC fallback until they save a timezone in settings.
+		Timezone string `json:"timezone"`
 	}
 	var signupReq SignUpReq
 	if err := c.BindJSON(&signupReq); err != nil {
@@ -136,6 +147,14 @@ func (h *Handler) signUp(c *gin.Context) {
 	}
 	if signupReq.DisplayName == "" {
 		signupReq.DisplayName = signupReq.Username
+	}
+
+	// A bad timezone isn't worth failing a signup over -- drop it and let the
+	// user correct it in settings, same as a client that never sent one.
+	if signupReq.Timezone != "" && !utils.IsValidTimezone(signupReq.Timezone) {
+		logging.FromContext(c).Warn("signup: ignoring invalid timezone",
+			"timezone", signupReq.Timezone, "username", signupReq.Username)
+		signupReq.Timezone = ""
 	}
 
 	// Validate username format
@@ -162,6 +181,7 @@ func (h *Handler) signUp(c *gin.Context) {
 		Password:    password,
 		DisplayName: signupReq.DisplayName,
 		Email:       signupReq.Email,
+		Timezone:    signupReq.Timezone,
 		CreatedAt:   time.Now().UTC(),
 		UpdatedAt:   time.Now().UTC(),
 	}); err != nil {
@@ -946,6 +966,45 @@ func (h *Handler) updateUserPassword(c *gin.Context) {
 
 }
 
+// validateUserImage constrains what a client may store in User.Image. The
+// field is later fed to storage.Delete by updateProfilePhoto, so an arbitrary
+// string here is a path-traversal primitive: a value like
+// "x/profiles/../users/<other id>/<uuid>.ext" is re-sliced at "profiles/" and
+// cleaned into another user's private upload key.
+//
+// Only two shapes are legitimate: an absolute http(s) URL (an OIDC picture
+// claim or a public-bucket URL), or the caller's own profiles/<id>/ storage
+// key. A signed key may round-trip back from GET /users with its signature
+// query attached, so that is stripped rather than rejected.
+func validateUserImage(image string, userID int) (string, error) {
+	if image == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(image, "http://") || strings.HasPrefix(image, "https://") {
+		if _, err := url.ParseRequestURI(image); err != nil {
+			return "", errors.New("Invalid image URL")
+		}
+		return image, nil
+	}
+
+	key := image
+	if idx := strings.IndexAny(key, "?#"); idx >= 0 {
+		key = key[:idx]
+	}
+	key = path.Clean(key)
+	// Legacy rows stored the storage base directory in the path
+	// (e.g. "uploads/profiles/2/uuid.jpg"); normalize to the relative key so
+	// a client echoing one back is not rejected. Cleaning first is what makes
+	// this safe — a traversal segment can no longer survive the re-slice.
+	if idx := strings.Index(key, "profiles/"); idx > 0 {
+		key = key[idx:]
+	}
+	if !strings.HasPrefix(key, fmt.Sprintf("profiles/%d/", userID)) {
+		return "", errors.New("Invalid image: must be an http(s) URL or your own profile photo path")
+	}
+	return key, nil
+}
+
 func (h *Handler) UpdateUserDetails(c *gin.Context) {
 	type UpdateUserReq struct {
 		DisplayName *string `json:"displayName" binding:"omitempty"`
@@ -975,7 +1034,14 @@ func (h *Handler) UpdateUserDetails(c *gin.Context) {
 		user.ChatID = *req.ChatID
 	}
 	if req.Image != nil {
-		user.Image = *req.Image
+		img, err := validateUserImage(*req.Image, user.ID)
+		if err != nil {
+			c.JSON(400, gin.H{
+				"error": err.Error(),
+			})
+			return
+		}
+		user.Image = img
 	}
 	if req.Timezone != nil {
 		if !utils.IsValidTimezone(*req.Timezone) {
@@ -1004,8 +1070,11 @@ func (h *Handler) CreateLongLivedToken(c *gin.Context) {
 	}
 
 	type TokenRequest struct {
-		Name    string `json:"name" binding:"required"`
-		MFACode string `json:"mfaCode"` // Optional MFA code for enhanced security
+		Name      string     `json:"name" binding:"required,max=100"`
+		Scopes    []string   `json:"scopes" binding:"required"`
+		ExpiresAt *time.Time `json:"expiresAt" binding:"required"`
+		CircleID  *int       `json:"circleId"`
+		MFACode   string     `json:"mfaCode"` // Optional MFA code for enhanced security
 	}
 	var req TokenRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -1013,7 +1082,15 @@ func (h *Handler) CreateLongLivedToken(c *gin.Context) {
 		return
 	}
 
-	// If user has MFA enabled and provides an MFA code, verify it
+	if !auth.ValidAPITokenScopes(req.Scopes) || req.ExpiresAt == nil || !req.ExpiresAt.After(time.Now().UTC()) || (req.CircleID != nil && *req.CircleID != currentUser.CircleID) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Explicit valid scopes, a future expiresAt, and an accessible circleId are required"})
+		return
+	}
+	if currentUser.MFAEnabled && req.MFACode == "" {
+		c.JSON(http.StatusForbidden, gin.H{"error": "MFA code required"})
+		return
+	}
+	// Verify step-up MFA when enabled.
 	if currentUser.MFAEnabled && req.MFACode != "" {
 		valid, newUsedCodes, err := h.mfaService.IsCodeValid(
 			currentUser.MFASecret,
@@ -1036,38 +1113,55 @@ func (h *Handler) CreateLongLivedToken(c *gin.Context) {
 		if newUsedCodes != currentUser.MFARecoveryUsed {
 			if err := h.userRepo.UpdateMFARecoveryCodes(c, currentUser.ID, newUsedCodes); err != nil {
 				logging.FromContext(c).Errorw("Failed to update recovery codes", "error", err)
+				c.AbortWithStatus(http.StatusInternalServerError)
+				return
 			}
 		}
 	}
 
 	// Step 1: Generate a secure random number
-	randomBytes := make([]byte, 16) // 128 bits are enough for strong randomness
+	randomBytes := make([]byte, 32) // 256-bit random secret
 	_, err := rand.Read(randomBytes)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate random part of the token"})
 		return
 	}
 
-	timestamp := time.Now().UTC().Unix()
-	hashInput := fmt.Sprintf("%s:%d:%x", currentUser.Username, timestamp, randomBytes)
-	hash := sha256.Sum256([]byte(hashInput))
-	token := hex.EncodeToString(hash[:])
+	tokenBody := hex.EncodeToString(randomBytes)
 
-	tokenModel, err := h.userRepo.StoreAPIToken(c, currentUser.ID, req.Name, token)
+	tokenModel, err := h.userRepo.StoreAPIToken(c, currentUser.ID, req.Name, tokenBody, uModel.APITokenPrefix, uRepo.APITokenOptions{Scopes: req.Scopes, ExpiresAt: req.ExpiresAt, CircleID: req.CircleID})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to store the token"})
 		return
 	}
 
-	response := gin.H{"res": tokenModel}
-
-	// If user has MFA enabled but didn't provide a code, suggest using MFA for enhanced security
-	if currentUser.MFAEnabled && req.MFACode == "" {
-		response["message"] = "API token created successfully. For enhanced security, consider providing an MFA code when creating API tokens."
+	type createTokenResponse struct {
+		Scopes    []string   `json:"scopes"`
+		ExpiresAt *time.Time `json:"expiresAt"`
+		CircleID  *int       `json:"circleId"`
+		ID        int        `json:"id"`
+		Name      string     `json:"name"`
+		UserID    int        `json:"userId"`
+		Token     string     `json:"token"`
+		Prefix    *string    `json:"prefix"`
+		CreatedAt time.Time  `json:"createdAt"`
 	}
+	resModel := createTokenResponse{
+		Scopes: tokenModel.Scopes, ExpiresAt: tokenModel.ExpiresAt, CircleID: tokenModel.CircleID,
+		ID:        tokenModel.ID,
+		Name:      tokenModel.Name,
+		UserID:    tokenModel.UserID,
+		Token:     uModel.BuildFullToken(uModel.APITokenPrefix, tokenBody),
+		Prefix:    tokenModel.Prefix,
+		CreatedAt: tokenModel.CreatedAt,
+	}
+
+	response := gin.H{"res": resModel}
 
 	c.JSON(http.StatusOK, response)
 }
+
+const tokenMask = "********" // Used for masking the token to display it after creation (8 asterisks)
 
 func (h *Handler) GetAllUserToken(c *gin.Context) {
 	currentUser, ok := auth.CurrentUser(c)
@@ -1082,7 +1176,34 @@ func (h *Handler) GetAllUserToken(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"res": tokens})
+	type listTokenResponse struct {
+		ID          int        `json:"id"`
+		Name        string     `json:"name"`
+		UserID      int        `json:"userId"`
+		Scopes      []string   `json:"scopes"`
+		ExpiresAt   *time.Time `json:"expiresAt"`
+		RevokedAt   *time.Time `json:"revokedAt"`
+		LastUsedAt  *time.Time `json:"lastUsedAt"`
+		CircleID    *int       `json:"circleId"`
+		MaskedToken *string    `json:"maskedToken"`
+		CreatedAt   time.Time  `json:"createdAt"`
+	}
+	resModels := make([]listTokenResponse, len(tokens))
+	for i := range tokens {
+		resModels[i] = listTokenResponse{
+			Scopes: tokens[i].Scopes, ExpiresAt: tokens[i].ExpiresAt, RevokedAt: tokens[i].RevokedAt, LastUsedAt: tokens[i].LastUsedAt, CircleID: tokens[i].CircleID,
+			ID:        tokens[i].ID,
+			Name:      tokens[i].Name,
+			UserID:    tokens[i].UserID,
+			CreatedAt: tokens[i].CreatedAt,
+		}
+		if tokens[i].Prefix != nil && tokens[i].Suffix != nil {
+			maskedToken := fmt.Sprintf("%s%s%s", *tokens[i].Prefix, tokenMask, *tokens[i].Suffix)
+			resModels[i].MaskedToken = &maskedToken
+		}
+	}
+
+	c.JSON(http.StatusOK, gin.H{"res": resModels})
 
 }
 
@@ -1102,6 +1223,133 @@ func (h *Handler) DeleteUserToken(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{})
+}
+
+// GetNotificationPreference returns the current user's notification profile
+// and overrides, plus the resolved (profile ⊕ overrides) value for every
+// known event type so clients don't need to re-implement the resolution rule.
+func (h *Handler) GetNotificationPreference(c *gin.Context) {
+	currentUser, ok := auth.CurrentUser(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "User not authenticated"})
+		return
+	}
+
+	pref, err := h.userRepo.GetNotificationPreference(c, currentUser.ID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to get notification preference"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"profile":    pref.Profile,
+		"overrides":  pref.Overrides,
+		"digestHour": pref.DigestHour,
+		"effective":  resolvedNotificationPreference(pref),
+	})
+}
+
+type UpdateNotificationPreferenceReq struct {
+	Profile   uModel.NotificationProfile   `json:"profile" binding:"required,oneof=balanced planner just_in_time persistent quiet custom"`
+	Overrides uModel.NotificationOverrides `json:"overrides"`
+	// DigestHour is a pointer so an omitted field leaves the previously saved
+	// hour untouched instead of resetting it to 0 (midnight).
+	DigestHour *int `json:"digestHour" binding:"omitempty,gte=0,lte=23"`
+}
+
+func (h *Handler) UpdateNotificationPreference(c *gin.Context) {
+	currentUser, ok := auth.CurrentUser(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "User not authenticated"})
+		return
+	}
+
+	var req UpdateNotificationPreferenceReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request: " + err.Error()})
+		return
+	}
+
+	current, err := h.userRepo.GetNotificationPreference(c, currentUser.ID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to load existing notification preference"})
+		return
+	}
+
+	// Picking a different named profile means "give me this profile's posture",
+	// so any overrides carried over from the previous one are dropped. Without
+	// this a client that posts back the resolved set it was showing (every event
+	// type, not just the flipped ones) would pin the old behavior and make the
+	// new profile cosmetic. Custom is exempt: it *is* the overrides.
+	overrides := req.Overrides
+	if req.Profile != current.Profile && req.Profile != uModel.NotificationProfileCustom {
+		overrides = nil
+	}
+
+	profile := req.Profile
+	sparse := uModel.SparseOverrides(profile, overrides)
+
+	// A request still asking for a plus-only type (an older client that doesn't
+	// know about the gate) is saved as the nearest free posture instead of
+	// being refused. The response then describes what was actually saved, so an
+	// unaware client re-renders the real state.
+	if !current.IsPlus {
+		profile, sparse = uModel.DowngradeToFree(profile, sparse)
+	}
+
+	pref := &uModel.UserNotificationPreference{
+		UserID:     currentUser.ID,
+		Profile:    profile,
+		Overrides:  sparse,
+		DigestHour: current.DigestHour,
+		IsPlus:     current.IsPlus,
+	}
+	if req.DigestHour != nil {
+		pref.DigestHour = *req.DigestHour
+	}
+
+	if err := h.userRepo.UpsertNotificationPreference(c, pref); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update notification preference"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"profile":    pref.Profile,
+		"overrides":  pref.Overrides,
+		"digestHour": pref.DigestHour,
+		"effective":  resolvedNotificationPreference(pref),
+	})
+}
+
+// resolvedNotificationPreference returns the on/off value for every known
+// event type after applying overrides on top of the profile default.
+func resolvedNotificationPreference(pref *uModel.UserNotificationPreference) map[uModel.NotificationEventType]bool {
+	eventTypes := uModel.AllEventTypes()
+	resolved := make(map[uModel.NotificationEventType]bool, len(eventTypes))
+	for _, t := range eventTypes {
+		resolved[t] = pref.Enabled(t)
+	}
+	return resolved
+}
+
+// maxNotificationTargetLength bounds a target id. Chat ids and user keys are
+// short; a Discord webhook URL is the longest thing that belongs here.
+const maxNotificationTargetLength = 2048
+
+// validateNotificationTarget checks a notification target before it is
+// stored. The Discord target is a webhook URL the server posts to, so it gets
+// the full check; the others are opaque ids belonging to their provider.
+func validateNotificationTarget(platform nModel.NotificationPlatform, target string) error {
+	if strings.TrimSpace(target) == "" {
+		return errors.New("notification target is required")
+	}
+	if len(target) > maxNotificationTargetLength {
+		return fmt.Errorf("notification target is longer than %d characters", maxNotificationTargetLength)
+	}
+	if platform == nModel.NotificationPlatformDiscord {
+		return webhook.ValidateDiscordWebhookURL(target)
+	}
+	return nil
 }
 
 func (h *Handler) UpdateNotificationTarget(c *gin.Context) {
@@ -1128,6 +1376,11 @@ func (h *Handler) UpdateNotificationTarget(c *gin.Context) {
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{})
+		return
+	}
+
+	if err := validateNotificationTarget(req.Type, req.Target); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 
@@ -1232,6 +1485,17 @@ func (h *Handler) setWebhook(c *gin.Context) {
 		return
 	}
 
+	// A blank URL clears the webhook; anything else has to be a destination
+	// this instance is willing to call.
+	if req.URL != nil {
+		if strings.TrimSpace(*req.URL) == "" {
+			req.URL = nil
+		} else if err := h.webhookPolicy.ValidateURL(c.Request.Context(), *req.URL); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+	}
+
 	err = h.circleRepo.SetWebhookURL(c, currentUser.CircleID, req.URL)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to set webhook URL"})
@@ -1290,20 +1554,29 @@ func (h *Handler) updateProfilePhoto(c *gin.Context) {
 		return
 	}
 
-	// Clean up the previous profile photo when it is a locally-stored path.
-	// Full https:// URLs (OIDC picture claims or public-bucket URLs) are
-	// skipped — public-bucket objects accumulate until a future cleanup pass.
-	if prev := currentUser.Image; prev != "" &&
-		!strings.HasPrefix(prev, "http://") &&
-		!strings.HasPrefix(prev, "https://") {
+	// Resolve managed URLs back to storage keys, but never delete external
+	// images or keys outside this user's own profile directory.
+	if prev := h.previousProfilePhotoKey(c, currentUser.Image, currentUser.ID); prev != "" {
 		// Legacy rows stored the storage base directory in the path
 		// (e.g. "uploads/profiles/..."); storage.Delete expects a key
 		// relative to BasePath.
 		if idx := strings.Index(prev, "profiles/"); idx > 0 {
 			prev = prev[idx:]
 		}
-		if derr := h.storage.Delete(c, []string{prev}); derr != nil {
-			logging.FromContext(c).Warnw("Failed to delete previous profile photo", "path", prev, "error", derr)
+		// prev ultimately comes from the user-editable Image field (see the
+		// PUT /users handler), so a value like "profiles/../users/1/x.jpg"
+		// would resolve outside the profiles/ tree once storage.Delete
+		// cleans it, and "profiles/<other id>/x.jpg" would hit another user's
+		// photo. Only delete keys that are still under this user's own
+		// profiles/<id>/ prefix after cleaning.
+		ownPrefix := fmt.Sprintf("profiles/%d/", currentUser.ID)
+		if clean := path.Clean(prev); strings.HasPrefix(clean, ownPrefix) {
+			// DeletePublic, not Delete: the photo was written with SavePublic,
+			// so with a separate public bucket Delete would issue the request
+			// against the private bucket and leave this one readable.
+			if derr := h.storage.DeletePublic(c, []string{clean}); derr != nil {
+				logging.FromContext(c).Warnw("Failed to delete previous profile photo", "path", clean, "error", derr)
+			}
 		}
 	}
 
@@ -1315,6 +1588,38 @@ func (h *Handler) updateProfilePhoto(c *gin.Context) {
 	// SignIfLocal passes through https:// URLs unchanged, so the response is
 	// correct regardless of whether a public bucket host is configured.
 	c.JSON(http.StatusOK, gin.H{"sign": h.signer.SignIfLocal(photoURL)})
+}
+
+// previousProfilePhotoKey recognizes URLs produced by this storage backend.
+// Compare origin and path rather than query strings: S3 presigned signatures
+// expire and change, but the underlying object key remains stable. Ownership
+// must be checked separately because Image is user-editable.
+func (h *Handler) previousProfilePhotoKey(c *gin.Context, image string, userID int) string {
+	if !strings.HasPrefix(image, "http://") && !strings.HasPrefix(image, "https://") {
+		return image // Legacy/local paths are validated by the cleanup below.
+	}
+	previous, err := url.Parse(image)
+	if err != nil || previous.User != nil {
+		return ""
+	}
+	ownPrefix := fmt.Sprintf("profiles/%d/", userID)
+	idx := strings.LastIndex(previous.Path, "/"+ownPrefix)
+	if idx < 0 {
+		return ""
+	}
+	key := previous.Path[idx+1:]
+	if clean := path.Clean(key); clean != key || !strings.HasPrefix(clean, ownPrefix) {
+		return ""
+	}
+	expectedURL, err := h.storage.GetPublicURL(c, key)
+	if err != nil {
+		return ""
+	}
+	expected, err := url.Parse(expectedURL)
+	if err != nil || previous.Scheme != expected.Scheme || previous.Host != expected.Host || previous.Path != expected.Path {
+		return ""
+	}
+	return key
 }
 
 func (h *Handler) getStorageUsage(c *gin.Context) {
@@ -1771,10 +2076,14 @@ func Routes(router *gin.Engine, h *Handler, jwtAuth *jwt.GinJWTMiddleware, multi
 		userRoutes.GET("/profile", h.GetUserProfile)
 		userRoutes.PUT("", h.UpdateUserDetails)
 		userRoutes.POST("/tokens", h.CreateLongLivedToken)
+		userRoutes.PUT("/tokens/:id", h.UpdateAPIToken)
+		userRoutes.GET("/tokens/scopes", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"res": auth.APITokenScopes()}) })
 		userRoutes.GET("/tokens", h.GetAllUserToken)
 		userRoutes.DELETE("/tokens/:id", h.DeleteUserToken)
 		userRoutes.PUT("/webhook", h.setWebhook)
 		userRoutes.PUT("/targets", h.UpdateNotificationTarget)
+		userRoutes.GET("/notifications/preferences", h.GetNotificationPreference)
+		userRoutes.PUT("/notifications/preferences", h.UpdateNotificationPreference)
 		userRoutes.PUT("change_password", h.updateUserPasswordLoggedInOnly)
 		userRoutes.POST("profile_photo", h.updateProfilePhoto)
 		userRoutes.GET("storage", h.getStorageUsage)
