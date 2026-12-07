@@ -34,7 +34,45 @@ const (
 	FrequencyTypeAlways        FrequencyType = "always"
 )
 
+// Priority levels for Chore.Priority (0-4, see handler.go PriorityReq binding).
+// Matches the frontend's P1-P4 convention: lower numbers are MORE urgent
+// (P1/PriorityUrgent is the most urgent, P4/PriorityLow is the least).
+const (
+	PriorityNone   = 0
+	PriorityUrgent = 1
+	PriorityHigh   = 2
+	PriorityMedium = 3
+	PriorityLow    = 4
+)
+
 type AssignmentStrategy string
+
+type AssignmentRotationMode string
+
+const (
+	AssignmentRotationModeDefault              AssignmentRotationMode = "default"
+	AssignmentRotationModeScheduledOccurrences AssignmentRotationMode = "scheduled_occurrences"
+	AssignmentRotationModeCompletions          AssignmentRotationMode = "completions"
+	AssignmentRotationModeWeek                 AssignmentRotationMode = "week"
+	AssignmentRotationModeMonth                AssignmentRotationMode = "month"
+)
+
+type AssignmentRotation struct {
+	Mode       AssignmentRotationMode `json:"mode"`
+	Count      *int                   `json:"count,omitempty"`
+	Weekday    *string                `json:"weekday,omitempty"`
+	DayOfMonth *int                   `json:"dayOfMonth,omitempty"`
+	Order      []int                  `json:"order,omitempty"`
+}
+
+// AssignmentRotationProgress is deliberately stored separately from the public
+// policy. It must never be serialized as assignmentRotation.
+type AssignmentRotationProgress struct {
+	ChoreID      int       `json:"-" gorm:"primaryKey;column:chore_id"`
+	Counter      int       `json:"-" gorm:"column:counter;not null;default:0"`
+	LastBoundary string    `json:"-" gorm:"column:last_boundary"`
+	UpdatedAt    time.Time `json:"-" gorm:"column:updated_at"`
+}
 
 const (
 	AssignmentStrategyRandom                   AssignmentStrategy = "random"
@@ -47,6 +85,7 @@ const (
 )
 
 type Chore struct {
+	CompletionActions      []CompletionAction         `json:"completionActions" gorm:"serializer:json;type:json"`
 	ID                     int                        `json:"id" gorm:"primary_key"`
 	Name                   string                     `json:"name" gorm:"column:name"`                                                                // Chore description
 	FrequencyType          FrequencyType              `json:"frequencyType" gorm:"column:frequency_type"`                                             // "daily", "weekly", "monthly", "yearly", "adaptive",or "custom"
@@ -57,6 +96,7 @@ type Chore struct {
 	AssignedTo             *int                       `json:"assignedTo" gorm:"column:assigned_to"`                                                   // Who the chore is assigned to
 	Assignees              []ChoreAssignees           `json:"assignees" gorm:"foreignkey:ChoreID;references:ID"`                                      // Assignees of the chore
 	AssignStrategy         AssignmentStrategy         `json:"assignStrategy" gorm:"column:assign_strategy"`                                           // How the chore is assigned
+	AssignmentRotation     *AssignmentRotation        `json:"assignmentRotation" gorm:"column:assignment_rotation;serializer:json;type:json"`         // Public handoff policy; runtime progress is stored separately
 	IsActive               bool                       `json:"isActive" gorm:"column:is_active"`                                                       // Whether the chore is active
 	Notification           bool                       `json:"notification" gorm:"column:notification"`                                                // Whether the chore has notification
 	NotificationMetadataV2 *NotificationMetadata      `json:"notificationMetadata" gorm:"column:notification_meta_v2;type:json"`                      // Additional notification information
@@ -77,8 +117,11 @@ type Chore struct {
 	IsPrivate              bool                       `json:"isPrivate" gorm:"column:is_private;default:false"`                                       // Whether the chore is private
 	ProjectID              *int                       `json:"projectId,omitempty" gorm:"column:project_id;index"`                                     // The project this chore belongs to
 	Project                *pModel.Project            `json:"project,omitempty" gorm:"foreignkey:ProjectID;references:ID"`                            // Project relationship
+	SectionID              *int                       `json:"sectionId,omitempty" gorm:"column:section_id;index"`                                     // The project section (board column) this chore is placed in; nil falls back to the project's first section
+	BoardPosition          int                        `json:"boardPosition" gorm:"column:board_position;not null;default:0"`                          // Ordering of the chore within its section, shared by every viewer of the project
 	SyncVersion            int64                      `json:"syncVersion" gorm:"column:sync_version;not null;default:0;index;index:idx_chores_circle_sync_version,priority:2"`
 	Attachments            []storageModel.StorageFile `json:"attachments,omitempty" gorm:"-"`
+	RotationAdvanceSlots   int                        `json:"-" gorm:"-"` // recurrence slots crossed while assigning the next occurrence
 }
 
 type Status int8
@@ -96,19 +139,20 @@ type ChoreAssignees struct {
 	UserID  int `json:"userId" gorm:"column:user_id;uniqueIndex:idx_chore_user"` // The user this assignee is for
 }
 type ChoreHistory struct {
-	ID          int                `json:"id" gorm:"primary_key"`                                       // Unique identifier
-	ChoreID     int                `json:"choreId" gorm:"column:chore_id"`                              // The chore this history is for
-	PerformedAt *time.Time         `json:"performedAt" gorm:"column:performed_at"`                      // When the chore was performed (completed or skipped)
-	CompletedBy int                `json:"completedBy" gorm:"column:completed_by"`                      // Who completed the chore
-	AssignedTo  *int               `json:"assignedTo" gorm:"column:assigned_to"`                        // Who the chore was assigned to
-	Note        *string            `json:"notes" gorm:"column:notes"`                                   // Notes about the chore
-	DueDate     *time.Time         `json:"dueDate" gorm:"column:due_date"`                              // When the chore was due
-	UpdatedAt   *time.Time         `json:"updatedAt" gorm:"column:updated_at"`                          // When the record was last updated
-	CreatedAt   time.Time          `json:"createdAt" gorm:"column:created_at;autoCreateTime;<-:create"` // When the record was created (immutable after insert)
-	Status      ChoreHistoryStatus `json:"status" gorm:"column:status"`                                 // Status of the chore (1=completed, 2=skipped)
-	Points      *int               `json:"points,omitempty" gorm:"column:points"`                       // Points for completing the chore
-	Duration    *int               `json:"duration,omitempty" gorm:"<-:false;-:migration"`              // Duration in seconds calculated from query (read-only, no DB column)
-	SyncVersion int64              `json:"syncVersion" gorm:"column:sync_version;not null;default:0;index:idx_chore_history_sync_version"`
+	ID               int                         `json:"id" gorm:"primary_key"`                                       // Unique identifier
+	ChoreID          int                         `json:"choreId" gorm:"column:chore_id"`                              // The chore this history is for
+	PerformedAt      *time.Time                  `json:"performedAt" gorm:"column:performed_at"`                      // When the chore was performed (completed or skipped)
+	CompletedBy      int                         `json:"completedBy" gorm:"column:completed_by"`                      // Who completed the chore
+	AssignedTo       *int                        `json:"assignedTo" gorm:"column:assigned_to"`                        // Who the chore was assigned to
+	Note             *string                     `json:"notes" gorm:"column:notes"`                                   // Notes about the chore
+	DueDate          *time.Time                  `json:"dueDate" gorm:"column:due_date"`                              // When the chore was due
+	UpdatedAt        *time.Time                  `json:"updatedAt" gorm:"column:updated_at"`                          // When the record was last updated
+	CreatedAt        time.Time                   `json:"createdAt" gorm:"column:created_at;autoCreateTime;<-:create"` // When the record was created (immutable after insert)
+	Status           ChoreHistoryStatus          `json:"status" gorm:"column:status"`                                 // Status of the chore (1=completed, 2=skipped)
+	Points           *int                        `json:"points,omitempty" gorm:"column:points"`                       // Points for completing the chore
+	Duration         *int                        `json:"duration,omitempty" gorm:"<-:false;-:migration"`              // Duration in seconds calculated from query (read-only, no DB column)
+	SyncVersion      int64                       `json:"syncVersion" gorm:"column:sync_version;not null;default:0;index:idx_chore_history_sync_version"`
+	RotationProgress *AssignmentRotationProgress `json:"-" gorm:"column:rotation_progress;serializer:json;type:json"`
 }
 
 type ChoreHistoryStatus int8
@@ -132,6 +176,9 @@ type FrequencyMetadata struct {
 	WeekPattern *Weekpattern `json:"weekPattern" binding:"omitempty,oneof=every_week week_of_month week_of_quarter"`
 	WeekNumbers []int        `json:"weekNumbers,omitempty"` // DEPRECATED: use Occurrences instead
 	Occurrences []*int       `json:"occurrences,omitempty"` // e.g. ["1","3","last"] for 1st, 3rd, and last occurrence of the day
+	// ScheduleBounds optionally narrows when the recurrence is live and when it
+	// stops. See bounds.go.
+	ScheduleBounds *ScheduleBounds `json:"scheduleBounds,omitempty"`
 }
 
 type Weekpattern string
@@ -148,7 +195,7 @@ type NotificationMetadata struct {
 	Nagging       bool                    `json:"nagging,omitempty"`
 	PreDue        bool                    `json:"predue,omitempty"`
 	CircleGroup   bool                    `json:"circleGroup,omitempty"`
-	CircleGroupID *int64                  `json:"circleGroupID" binding:"required_with=CircleGroup,omitempty,gt=0"`
+	CircleGroupID *int64                  `json:"circleGroupID" binding:"required_with=CircleGroup,omitempty,lt=0"`
 	Templates     []*NotificationTemplate `json:"templates,omitempty" validate:"max=5"` // Template for notification
 }
 
@@ -185,11 +232,15 @@ type ChoreDetail struct {
 	CreatedBy           int                        `json:"createdBy" gorm:"column:created_by"`
 	CompletionWindow    *int                       `json:"completionWindow,omitempty" gorm:"column:completion_window"`
 	Subtasks            *[]stModel.SubTask         `json:"subTasks,omitempty" gorm:"foreignkey:ChoreID;references:ID"`
+	Assignees           []ChoreAssignees           `json:"assignees" gorm:"foreignkey:ChoreID;references:ID"`
 	Status              Status                     `json:"status" gorm:"column:status"`
 	Duration            int                        `json:"duration" gorm:"column:duration"` // Total duration in seconds for the chore
 	StartTime           *time.Time                 `json:"startTime" gorm:"column:start_time"`
 	TimerUpdatedAt      *time.Time                 `json:"timerUpdatedAt" gorm:"column:timer_updated_at"` // When the chore was last started
 	ProjectID           *int                       `json:"projectId,omitempty" gorm:"column:project_id"`
+	CircleID            int                        `json:"circleId" gorm:"column:circle_id"`             // Needed client-side to resolve the viewer's circle role (approve/edit permissions)
+	IsPrivate           bool                       `json:"isPrivate" gorm:"column:is_private"`           //
+	AssignStrategy      AssignmentStrategy         `json:"assignStrategy" gorm:"column:assign_strategy"` //
 	IsActive            bool                       `json:"isActive" gorm:"column:is_active"`
 	SyncVersion         int64                      `json:"syncVersion" gorm:"column:sync_version"`
 	Attachments         []storageModel.StorageFile `json:"attachments,omitempty" gorm:"-"`
@@ -271,7 +322,48 @@ func (c *Chore) CanEdit(userID int, circleUsers []*cModel.UserCircleDetail, upda
 	return nil
 
 }
+
+// CanDelegate reports whether userID may hand the chore to another assignee.
+// Unlike CanEdit, any active circle member may delegate, not only the creator
+// or an admin; the stale updatedAt check is the same.
+func (c *Chore) CanDelegate(userID int, circleUsers []*cModel.UserCircleDetail, updatedAt *time.Time) error {
+	isMember := false
+	for _, cu := range circleUsers {
+		if cu.UserID == userID && cu.IsActive {
+			isMember = true
+			break
+		}
+	}
+	if !isMember {
+		return errors.New("user is not a member of this circle")
+	}
+	if updatedAt != nil {
+		if c.UpdatedAt.After(*updatedAt) {
+			return errors.New("chore has been modified by another user, please refresh and try again")
+		}
+		if updatedAt.After(time.Now().UTC().Add(30 * time.Second)) {
+			return errors.New("updatedAt is in the future and cannot be used to edit the chore")
+		}
+	}
+	return nil
+}
+
+// restrictingProject returns the chore's project when that project limits who can
+// see its chores (private or shared with selected members) and is loaded.
+func (c *Chore) restrictingProject() *pModel.Project {
+	if c.Project != nil && c.Project.IsPrivate && (c.ProjectID == nil || *c.ProjectID == c.Project.ID) {
+		return c.Project
+	}
+	return nil
+}
+
 func (c *Chore) CanView(userID int, circleUsers []*cModel.UserCircleDetail) bool {
+	// A restricted project is the outer boundary: its audience sees every chore in
+	// it and nobody else does, whatever the chore's own flag or assignees say.
+	// This matches privacyPredicate in the repository.
+	if project := c.restrictingProject(); project != nil {
+		return project.CanView(userID)
+	}
 	// if private then only creator and assignees can view:
 	if c.IsPrivate {
 		if c.CreatedBy == userID {
@@ -294,6 +386,16 @@ func (c *Chore) CanView(userID int, circleUsers []*cModel.UserCircleDetail) bool
 	return false
 }
 func (c *Chore) CanComplete(userID int, circleUsers []*cModel.UserCircleDetail) bool {
+	if project := c.restrictingProject(); project != nil {
+		if !project.CanView(userID) {
+			return false
+		}
+		// Unassigned chores in a shared project can be picked up by anyone who
+		// can see the project, like unassigned public chores within the circle.
+		if c.AssignStrategy == AssignmentStrategyNoAssignee && (c.AssignedTo == nil || *c.AssignedTo == 0) {
+			return true
+		}
+	}
 	// If using no assignee strategy, allow any circle member to complete
 	if c.AssignStrategy == AssignmentStrategyNoAssignee && (c.AssignedTo == nil || *c.AssignedTo == 0) {
 		if !c.IsPrivate {

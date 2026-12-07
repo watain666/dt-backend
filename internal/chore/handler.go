@@ -2,6 +2,7 @@ package chore
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -23,9 +24,12 @@ import (
 	lModel "donetick.com/core/internal/label/model"
 	lRepo "donetick.com/core/internal/label/repo"
 	"donetick.com/core/internal/notifier"
+	"donetick.com/core/internal/notifier/dispatch"
+	"donetick.com/core/internal/notifier/push"
 	nRepo "donetick.com/core/internal/notifier/repo"
 	nps "donetick.com/core/internal/notifier/service"
 	fcmService "donetick.com/core/internal/notifier/service/fcm"
+	pModel "donetick.com/core/internal/project/model"
 	pjRepo "donetick.com/core/internal/project/repo"
 	"donetick.com/core/internal/realtime"
 	storage "donetick.com/core/internal/storage"
@@ -40,6 +44,7 @@ import (
 	"donetick.com/core/internal/utils"
 	"donetick.com/core/logging"
 	"github.com/gin-gonic/gin"
+	"github.com/gin-gonic/gin/binding"
 	"gorm.io/gorm"
 )
 
@@ -53,6 +58,8 @@ type Handler struct {
 	lRepo           *lRepo.LabelRepository
 	uRepo           *uRepo.UserRepository
 	deviceRepo      *dRepo.DeviceRepository
+	pushSender      *push.Sender
+	dispatcher      *dispatch.Dispatcher
 	eventProducer   *events.EventsProducer
 	stRepo          *stRepo.SubTasksRepository
 	storageRepo     *storageRepo.StorageRepository
@@ -68,15 +75,19 @@ func NewHandler(cr *chRepo.ChoreRepository, circleRepo *cRepo.CircleRepository, 
 	stor storage.Storage,
 	ur *uRepo.UserRepository,
 	dr *dRepo.DeviceRepository,
+	ps *push.Sender,
 	stoRepo *storageRepo.StorageRepository,
 	signer storage.URLSigner,
 	rts *realtime.RealTimeService,
+	dispatcher *dispatch.Dispatcher,
 	projectRepo *pjRepo.ProjectRepository) *Handler {
 	return &Handler{
 		choreRepo:       cr,
 		pjRepo:          projectRepo,
 		uRepo:           ur,
 		deviceRepo:      dr,
+		pushSender:      ps,
+		dispatcher:      dispatcher,
 		circleRepo:      circleRepo,
 		notifier:        nt,
 		nPlanner:        np,
@@ -118,17 +129,12 @@ func (h *Handler) GetChores(c *gin.Context) {
 		return
 	}
 	includeArchived := false
-	includeSubtasks := false
-
-	if c.Query("includeSubtasks") == "true" {
-		includeSubtasks = true
-	}
 
 	if c.Query("includeArchived") == "true" {
 		includeArchived = true
 	}
 
-	chores, err := h.choreRepo.GetChores(c, u.CircleID, u.ID, includeArchived, nil, includeSubtasks)
+	chores, err := h.choreRepo.GetChores(c, u.CircleID, u.ID, includeArchived, nil, true)
 	if err != nil {
 		logger.Error("Failed to retrieve chores", "error", err, "userID", u.ID, "circleID", u.CircleID, "includeArchived", includeArchived)
 		c.JSON(500, gin.H{
@@ -308,6 +314,7 @@ func (h *Handler) signAttachments(c *gin.Context, attachments []storageModel.Sto
 
 // region: request models
 type ChoreReq struct {
+	CompletionActions    *[]chModel.CompletionAction   `json:"completionActions"`
 	ID                   int                           `json:"id"`
 	Name                 string                        `json:"name" binding:"required"`
 	FrequencyType        chModel.FrequencyType         `json:"frequencyType" binding:"required,oneof=once daily weekly monthly yearly adaptive interval days_of_the_week day_of_the_month trigger no_repeat always"`
@@ -318,6 +325,7 @@ type ChoreReq struct {
 	AssignedTo           *int                          `json:"assignedTo" binding:"omitempty"`
 	Assignees            []chModel.ChoreAssignees      `json:"assignees" binding:"dive"`
 	AssignStrategy       chModel.AssignmentStrategy    `json:"assignStrategy" binding:"required,oneof=no_assignee least_assigned least_completed random keep_last_assigned random_except_last_assigned round_robin"`
+	AssignmentRotation   *chModel.AssignmentRotation   `json:"assignmentRotation"`
 	IsActive             *bool                         `json:"isActive" binding:"omitempty"`
 	Notification         bool                          `json:"notification"`
 	NotificationMetadata *chModel.NotificationMetadata `json:"notificationMetadata"`
@@ -331,8 +339,36 @@ type ChoreReq struct {
 	RequireApproval      bool                          `json:"requireApproval" binding:"omitempty"`
 	IsPrivate            *bool                         `json:"isPrivate" binding:"omitempty"`
 	ProjectID            *int                          `json:"projectId" binding:"omitempty"`
-	ThingTrigger         *tModel.ThingTrigger          `json:"thingTrigger"`
-	DraftId              *string                       `json:"draftId,omitempty"`
+	// SectionID places a new chore directly into one of projectId's board
+	// columns. Ignored when ProjectID is nil; a chore without a section falls
+	// back to the project's first one when rendered.
+	SectionID    *int                 `json:"sectionId" binding:"omitempty"`
+	ThingTrigger *tModel.ThingTrigger `json:"thingTrigger"`
+	DraftId      *string              `json:"draftId,omitempty"`
+
+	// nextDueDateSet is true when the request has a nextDueDate key, so an
+	// explicit null (remove the due date) can be told apart from an absent field.
+	nextDueDateSet bool
+	// assignmentRotationSet similarly distinguishes clearing a policy from
+	// leaving it unchanged on PUT.
+	assignmentRotationSet bool
+}
+
+func (r *ChoreReq) UnmarshalJSON(data []byte) error {
+	type choreReqFields ChoreReq
+	if err := json.Unmarshal(data, (*choreReqFields)(r)); err != nil {
+		return err
+	}
+	var present struct {
+		NextDueDate        json.RawMessage `json:"nextDueDate"`
+		AssignmentRotation json.RawMessage `json:"assignmentRotation"`
+	}
+	if err := json.Unmarshal(data, &present); err != nil {
+		return err
+	}
+	r.nextDueDateSet = present.NextDueDate != nil
+	r.assignmentRotationSet = present.AssignmentRotation != nil
+	return nil
 }
 
 type ActionOptions struct {
@@ -462,11 +498,69 @@ func (h *Handler) CreateChore(c *gin.Context) {
 		return
 	}
 
+	status, response := h.createChore(c, currentUser, choreReq)
+	c.JSON(status, response)
+}
+
+// BulkCreateChoresReq decodes items separately so an invalid chore does not
+// prevent valid chores in the same batch from being created.
+type BulkCreateChoresReq struct {
+	Chores []json.RawMessage `json:"chores" binding:"required,min=1,max=100"`
+}
+
+// BulkCreateChores godoc
+//
+//	@Summary Create multiple chores
+//	@Description Creates up to 100 chores in request order. Each item uses the single-create request format and is validated independently; failures do not stop subsequent items. Results contain the zero-based index, HTTP status, and single-create response fields. Creation is not atomic; a failure after persistence also includes the created ID in res.
+//	@Tags chores
+//	@Accept json
+//	@Produce json
+//	@Security JWTKeyAuth
+//	@Security APIKeyAuth
+//	@Param chores body BulkCreateChoresReq true "Chores to create"
+//	@Success 200 {object} map[string]interface{} "res: ordered per-item results"
+//	@Failure 400 {object} map[string]string "Invalid request format"
+//	@Failure 401 {object} map[string]string "Authentication failed"
+//	@Router /chores/bulk [post]
+func (h *Handler) BulkCreateChores(c *gin.Context) {
+	currentUser, ok := auth.CurrentUser(c)
+	if !ok {
+		c.JSON(401, gin.H{"error": "Authentication failed"})
+		return
+	}
+
+	var req BulkCreateChoresReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(400, gin.H{"error": "Invalid request format", "details": err.Error()})
+		return
+	}
+
+	results := make([]gin.H, 0, len(req.Chores))
+	for index, raw := range req.Chores {
+		var choreReq ChoreReq
+		if err := binding.JSON.BindBody(raw, &choreReq); err != nil {
+			results = append(results, gin.H{
+				"index":   index,
+				"status":  http.StatusBadRequest,
+				"error":   "Invalid request format",
+				"details": err.Error(),
+			})
+			continue
+		}
+		status, response := h.createChore(c, currentUser, choreReq)
+		response["index"] = index
+		response["status"] = status
+		results = append(results, response)
+	}
+	c.JSON(200, gin.H{"res": results})
+}
+
+func (h *Handler) createChore(c *gin.Context, currentUser *uModel.UserDetails, choreReq ChoreReq) (int, gin.H) {
+	logger := logging.FromContext(c)
 	circleUsers, err := h.circleRepo.GetCircleUsers(c, currentUser.CircleID)
 	if err != nil {
 		logger.Error("Failed to retrieve circle users", "error", err, "circleID", currentUser.CircleID, "userID", currentUser.ID)
-		c.JSON(500, gin.H{"error": "Failed to retrieve circle users"})
-		return
+		return 500, gin.H{"error": "Failed to retrieve circle users"}
 	}
 
 	assignees := choreReq.Assignees
@@ -487,10 +581,7 @@ func (h *Handler) CreateChore(c *gin.Context) {
 			}
 		}
 		if !userFound {
-			c.JSON(400, gin.H{
-				"error": "Assignee not found in circle",
-			})
-			return
+			return 400, gin.H{"error": "Assignee not found in circle"}
 		}
 
 	}
@@ -505,10 +596,7 @@ func (h *Handler) CreateChore(c *gin.Context) {
 			}
 		}
 		if !assigneeFound {
-			c.JSON(400, gin.H{
-				"error": "Assigned to not found in assignees",
-			})
-			return
+			return 400, gin.H{"error": "Assigned to not found in assignees"}
 		}
 	}
 	// Remove the auto-assignment logic - if no assignee then keep no assignee
@@ -516,22 +604,50 @@ func (h *Handler) CreateChore(c *gin.Context) {
 	var dueDate *time.Time
 	if choreReq.NextDueDate != nil {
 		utcDate := choreReq.NextDueDate.UTC()
+		if fm := choreReq.FrequencyMetadata; choreReq.FrequencyType == chModel.FrequencyTypeDayOfTheWeek && fm != nil && len(fm.Days) > 0 &&
+			(fm.WeekPattern == nil || *fm.WeekPattern == "" || *fm.WeekPattern == chModel.WeekpatternEveryWeek) {
+			loc := choreLocation(c, &chModel.Chore{FrequencyMetadataV2: fm})
+			utcDate = firstDueDateOnSelectedWeekday(utcDate, fm.Days, loc)
+		}
 		dueDate = &utcDate
 	}
 
 	// Before the defaults, so a chore inheriting privacy from its project isn't warned
 	// about defaulting to public.
 	if err := h.inheritProjectPrivacy(c, &choreReq, currentUser.ID, currentUser.CircleID); err != nil {
-		c.JSON(400, gin.H{
-			"error": err.Error(),
-		})
-		return
+		return 400, gin.H{"error": err.Error()}
 	}
 
+	if err := h.validateCompletionActions(c, choreReq.CompletionActions, currentUser.ID); err != nil {
+		return 400, gin.H{"error": err.Error()}
+	}
 	warnings := setCreateChoreDefaults(&choreReq)
+
+	// The client sends the first due date directly, so it is the one occurrence
+	// the scheduler never derives: it has to be moved into the active period here.
+	if dueDate != nil {
+		bounded, err := applyScheduleBounds(c, choreFromReq(&choreReq, dueDate), *dueDate)
+		if err != nil {
+			return 400, gin.H{"error": "Error applying recurrence bounds"}
+		}
+		dueDate = bounded
+	}
+
 	if !choreReq.Notification && choreReq.NotificationMetadata != nil {
 		warnings = append(warnings, "notificationMetadata provided while notification is false; ignoring metadata")
 		choreReq.NotificationMetadata = nil
+	}
+
+	rotation, err := validateAndNormalizeAssignmentRotation(choreReq.AssignmentRotation, choreReq.AssignStrategy, choreReq.FrequencyType, choreReq.Assignees, dueDate)
+	if err != nil {
+		return 400, gin.H{"error": err.Error()}
+	}
+
+	// A section only means something inside its project; drop it if the
+	// request didn't also place the chore in one.
+	var sectionID *int
+	if choreReq.ProjectID != nil {
+		sectionID = choreReq.SectionID
 	}
 
 	createdChore := &chModel.Chore{
@@ -542,6 +658,7 @@ func (h *Handler) CreateChore(c *gin.Context) {
 		FrequencyMetadataV2:    choreReq.FrequencyMetadata,
 		NextDueDate:            dueDate,
 		AssignStrategy:         choreReq.AssignStrategy,
+		AssignmentRotation:     rotation,
 		AssignedTo:             choreReq.AssignedTo,
 		IsRolling:              choreReq.IsRolling,
 		UpdatedBy:              currentUser.ID,
@@ -558,9 +675,13 @@ func (h *Handler) CreateChore(c *gin.Context) {
 		RequireApproval:        choreReq.RequireApproval,
 		IsPrivate:              *choreReq.IsPrivate,
 		ProjectID:              choreReq.ProjectID,
+		SectionID:              sectionID,
 		// SubTasks removed to prevent duplicate creation - handled by UpdateSubtask call below
 		// it's need custom logic to handle subtask creation as we send negative ids sometimes when we creating parent child releationship
 		// when the subtask is not yet created
+	}
+	if choreReq.CompletionActions != nil {
+		createdChore.CompletionActions = *choreReq.CompletionActions
 	}
 	assigneeIDs := make([]int, 0, len(choreReq.Assignees))
 	for _, assignee := range choreReq.Assignees {
@@ -569,20 +690,27 @@ func (h *Handler) CreateChore(c *gin.Context) {
 	id, err := h.choreRepo.CreateChoreWithAssignees(c, createdChore, assigneeIDs, currentUser.ID)
 	createdChore.ID = id
 
+	if errors.Is(err, chRepo.ErrAssigneeOutsideProject) {
+		return 400, gin.H{"error": err.Error()}
+	}
 	if err != nil {
 		logger.Error("Failed to create chore", "error", err, "userID", currentUser.ID, "circleID", currentUser.CircleID)
-		c.JSON(500, gin.H{
-			"error": "Failed to create chore",
-		})
-		return
+		if errors.Is(err, chRepo.ErrSectionOutsideProject) {
+			return 400, gin.H{"error": err.Error()}
+		}
+		return 500, gin.H{"error": "Failed to create chore"}
 	}
 
 	if choreReq.SubTasks != nil {
-		if h.stRepo.UpdateSubtask(c, createdChore.ID, nil, *choreReq.SubTasks) != nil {
-			c.JSON(500, gin.H{
-				"error": "Error adding subtasks",
-			})
-			return
+		newSubTasks := *choreReq.SubTasks
+		if token, ok := auth.CurrentAPIToken(c); ok && !auth.TokenHasScope(token.Scopes, "chores:execute") {
+			for i := range newSubTasks {
+				newSubTasks[i].CompletedAt = nil
+				newSubTasks[i].CompletedBy = 0
+			}
+		}
+		if h.stRepo.UpdateSubtask(c, createdChore.ID, nil, newSubTasks) != nil {
+			return 500, gin.H{"error": "Error adding subtasks", "res": id}
 		}
 	}
 
@@ -592,28 +720,21 @@ func (h *Handler) CreateChore(c *gin.Context) {
 			labelsV2[i] = int(label.LabelID)
 		}
 		if err := h.lRepo.AssignLabelsToChore(c, createdChore.ID, currentUser.ID, currentUser.CircleID, labelsV2, []int{}); err != nil {
-			c.JSON(500, gin.H{
-				"error": "Error adding labels",
-			})
-			return
+			return 500, gin.H{"error": "Error adding labels", "res": id}
 		}
 	}
 
 	if choreReq.Description != nil {
 		description := *choreReq.Description
 		if err := h.cleanUpUnreferencedFiles(c, currentUser.ID, storageModel.EntityTypeChoreDescription, createdChore.ID, description); err != nil {
-			c.JSON(500, gin.H{
-				"error": "Error processing description",
-			})
-			return
+			return 500, gin.H{"error": "Error processing description", "res": id}
 		}
 	}
 
 	if choreReq.DraftId != nil && *choreReq.DraftId != "" {
 		if err := h.storageRepo.ReassignDraftAttachments(c, *choreReq.DraftId, currentUser.ID, createdChore.ID); err != nil {
 			logger.Error("Failed to reassign draft attachments", "error", err, "draftID", *choreReq.DraftId)
-			c.JSON(500, gin.H{"error": "Error processing attachments"})
-			return
+			return 500, gin.H{"error": "Error processing attachments", "res": id}
 		}
 	}
 
@@ -622,11 +743,15 @@ func (h *Handler) CreateChore(c *gin.Context) {
 	eventChore, err := h.choreRepo.GetChore(c, createdChore.ID, currentUser.ID, currentUser.CircleID)
 	if err != nil {
 		logger.Error("Failed to reload created chore", "error", err)
-		c.JSON(500, gin.H{"error": "Failed to reload created chore"})
-		return
+		return 500, gin.H{"error": "Failed to reload created chore", "res": id}
 	}
+	// Copy Gin's pooled context before leaving the handler and detach request
+	// cancellation so notification planning can finish after the response.
+	notificationContext := context.WithoutCancel(c.Copy())
 	go func() {
-		h.nPlanner.GenerateNotifications(c, eventChore)
+		ctx, cancel := context.WithTimeout(notificationContext, 30*time.Second)
+		defer cancel()
+		h.nPlanner.GenerateChoreNotifications(ctx, eventChore, nil, currentUser.ID)
 	}()
 
 	h.eventProducer.ChoreCreated(c, currentUser.WebhookURL, eventChore, &currentUser.User)
@@ -637,16 +762,28 @@ func (h *Handler) CreateChore(c *gin.Context) {
 		broadcaster.BroadcastChoreCreated(eventChore, &currentUser.User)
 	}
 
-	shouldReturn := handleThingAssociation(choreReq, createdChore, h, c, &currentUser.User)
-	if shouldReturn {
-		return
+	if status, response := associateThing(choreReq, createdChore, h, c, &currentUser.User); response != nil {
+		response["res"] = id
+		return status, response
 	}
 	response := gin.H{"res": id}
 	if len(warnings) > 0 {
 		response["warnings"] = warnings
 	}
 
-	c.JSON(200, response)
+	return 200, response
+}
+
+// choreFromReq builds the minimum chore the scheduler needs to walk a
+// recurrence sequence, for use before the chore itself exists.
+func choreFromReq(choreReq *ChoreReq, dueDate *time.Time) *chModel.Chore {
+	return &chModel.Chore{
+		ID:                  choreReq.ID,
+		FrequencyType:       choreReq.FrequencyType,
+		Frequency:           *choreReq.Frequency,
+		FrequencyMetadataV2: choreReq.FrequencyMetadata,
+		NextDueDate:         dueDate,
+	}
 }
 
 func setCreateChoreDefaults(choreReq *ChoreReq) []string {
@@ -795,35 +932,50 @@ func (h *Handler) EditChore(c *gin.Context) {
 		return
 	}
 
-	// Create a map to store the existing labels for quick lookup
-	oldLabelsMap := make(map[int]struct{})
-	for _, oldLabel := range *oldChore.LabelsV2 {
-		oldLabelsMap[oldLabel.ID] = struct{}{}
+	if choreReq.CompletionActions == nil {
+		choreReq.CompletionActions = &oldChore.CompletionActions
 	}
-	newLabelMap := make(map[int]struct{})
-	for _, newLabel := range *choreReq.LabelsV2 {
-		newLabelMap[newLabel.LabelID] = struct{}{}
-	}
-	// check what labels need to be added and what labels need to be deleted:
-	labelsV2ToAdd := make([]int, 0)
-	labelsV2ToBeRemoved := make([]int, 0)
-
-	for _, label := range *choreReq.LabelsV2 {
-		if _, ok := oldLabelsMap[label.LabelID]; !ok {
-			labelsV2ToAdd = append(labelsV2ToAdd, label.LabelID)
-		}
-	}
-	for _, oldLabel := range *oldChore.LabelsV2 {
-		if _, ok := newLabelMap[oldLabel.ID]; !ok {
-			labelsV2ToBeRemoved = append(labelsV2ToBeRemoved, oldLabel.ID)
-		}
-	}
-
-	if err := h.lRepo.AssignLabelsToChore(c, choreReq.ID, currentUser.ID, currentUser.CircleID, labelsV2ToAdd, labelsV2ToBeRemoved); err != nil {
-		c.JSON(500, gin.H{
-			"error": "Error adding labels",
-		})
+	if err := h.validateCompletionActions(c, choreReq.CompletionActions, oldChore.CreatedBy); err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
 		return
+	}
+	// Labels are only touched when the request carries them: an update without
+	// labelsV2 keeps the chore's current labels.
+	if choreReq.LabelsV2 != nil {
+		// Create a map to store the existing labels for quick lookup
+		oldLabelsMap := make(map[int]struct{})
+		if oldChore.LabelsV2 != nil {
+			for _, oldLabel := range *oldChore.LabelsV2 {
+				oldLabelsMap[oldLabel.ID] = struct{}{}
+			}
+		}
+		newLabelMap := make(map[int]struct{})
+		for _, newLabel := range *choreReq.LabelsV2 {
+			newLabelMap[newLabel.LabelID] = struct{}{}
+		}
+		// check what labels need to be added and what labels need to be deleted:
+		labelsV2ToAdd := make([]int, 0)
+		labelsV2ToBeRemoved := make([]int, 0)
+
+		for _, label := range *choreReq.LabelsV2 {
+			if _, ok := oldLabelsMap[label.LabelID]; !ok {
+				labelsV2ToAdd = append(labelsV2ToAdd, label.LabelID)
+			}
+		}
+		if oldChore.LabelsV2 != nil {
+			for _, oldLabel := range *oldChore.LabelsV2 {
+				if _, ok := newLabelMap[oldLabel.ID]; !ok {
+					labelsV2ToBeRemoved = append(labelsV2ToBeRemoved, oldLabel.ID)
+				}
+			}
+		}
+
+		if err := h.lRepo.AssignLabelsToChore(c, choreReq.ID, currentUser.ID, currentUser.CircleID, labelsV2ToAdd, labelsV2ToBeRemoved); err != nil {
+			c.JSON(500, gin.H{
+				"error": "Error adding labels",
+			})
+			return
+		}
 	}
 	description := ""
 	if choreReq.Description != nil {
@@ -836,16 +988,43 @@ func (h *Handler) EditChore(c *gin.Context) {
 		return
 	}
 	var dueDate *time.Time
-	if choreReq.NextDueDate != nil {
+	switch {
+	case choreReq.NextDueDate != nil:
 		utcDate := choreReq.NextDueDate.UTC()
 		dueDate = &utcDate
-	} else {
+	case choreReq.nextDueDateSet && !choreReq.IsRolling:
+		// An explicit null removes the due date; leaving the field out keeps it.
+		dueDate = nil
+	default:
 		dueDate = oldChore.NextDueDate
 	}
 
 	setEditChoreDefaults(&choreReq, oldChore)
 
+	rotation := oldChore.AssignmentRotation
+	if choreReq.assignmentRotationSet {
+		rotation, err = validateAndNormalizeAssignmentRotation(choreReq.AssignmentRotation, choreReq.AssignStrategy, choreReq.FrequencyType, choreReq.Assignees, dueDate)
+	} else if rotation != nil {
+		rotation, err = validateAndNormalizeAssignmentRotation(rotation, choreReq.AssignStrategy, choreReq.FrequencyType, choreReq.Assignees, dueDate)
+	}
+	if err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
+		return
+	}
+
+	// Editing bounds has to move the current due date too, otherwise a newly
+	// narrowed chore keeps firing until its next completion.
+	if dueDate != nil {
+		bounded, err := applyScheduleBounds(c, choreFromReq(&choreReq, dueDate), *dueDate)
+		if err != nil {
+			c.JSON(400, gin.H{"error": "Error applying recurrence bounds"})
+			return
+		}
+		dueDate = bounded
+	}
+
 	updatedChore := &chModel.Chore{ // TODO: Assignees are missing
+		CompletionActions:      *choreReq.CompletionActions,
 		ID:                     choreReq.ID,
 		Name:                   choreReq.Name,
 		FrequencyType:          choreReq.FrequencyType,
@@ -853,6 +1032,7 @@ func (h *Handler) EditChore(c *gin.Context) {
 		FrequencyMetadataV2:    choreReq.FrequencyMetadata,
 		NextDueDate:            dueDate,
 		AssignStrategy:         choreReq.AssignStrategy,
+		AssignmentRotation:     rotation,
 		AssignedTo:             choreReq.AssignedTo,
 		IsRolling:              choreReq.IsRolling,
 		IsActive:               *choreReq.IsActive,
@@ -877,6 +1057,10 @@ func (h *Handler) EditChore(c *gin.Context) {
 		assigneeIDs = append(assigneeIDs, assignee.UserID)
 	}
 	if err := h.choreRepo.UpdateChoreVisibilityForUser(c, updatedChore, assigneeIDs, currentUser.ID); err != nil {
+		if errors.Is(err, chRepo.ErrAssigneeOutsideProject) {
+			c.JSON(400, gin.H{"error": err.Error()})
+			return
+		}
 		c.JSON(500, gin.H{
 			"error": "Error adding chore",
 		})
@@ -904,6 +1088,15 @@ func (h *Handler) EditChore(c *gin.Context) {
 			}
 		}
 
+		// Editing a chore only requires chores:write. Subtask completion is
+		// gated behind chores:execute, so an API token without that scope
+		// cannot smuggle completion changes in through an otherwise-unrelated
+		// subtask edit (e.g. renaming/reordering).
+		canExecute := true
+		if token, ok := auth.CurrentAPIToken(c); ok {
+			canExecute = auth.TokenHasScope(token.Scopes, "chores:execute")
+		}
+
 		for _, newSubTask := range *choreReq.SubTasks {
 			found := false
 			newSubTask.ChoreID = oldChore.ID
@@ -912,6 +1105,10 @@ func (h *Handler) EditChore(c *gin.Context) {
 				if existedSubTask.ID == newSubTask.ID {
 					if existedSubTask.Name != newSubTask.Name || existedSubTask.OrderID != newSubTask.OrderID {
 						// there is a change in the subtask, update it
+						if !canExecute {
+							newSubTask.CompletedAt = existedSubTask.CompletedAt
+							newSubTask.CompletedBy = existedSubTask.CompletedBy
+						}
 						break
 					}
 					found = true
@@ -919,6 +1116,10 @@ func (h *Handler) EditChore(c *gin.Context) {
 				}
 			}
 			if !found {
+				if !canExecute {
+					newSubTask.CompletedAt = nil
+					newSubTask.CompletedBy = 0
+				}
 				ToBeAdded = append(ToBeAdded, newSubTask)
 			}
 		}
@@ -950,8 +1151,11 @@ func (h *Handler) EditChore(c *gin.Context) {
 		c.JSON(500, gin.H{"error": "Failed to reload updated chore"})
 		return
 	}
+	notificationContext := context.WithoutCancel(c.Copy())
 	go func() {
-		h.nPlanner.GenerateNotifications(c, eventChore)
+		ctx, cancel := context.WithTimeout(notificationContext, 30*time.Second)
+		defer cancel()
+		h.nPlanner.GenerateChoreNotifications(ctx, eventChore, oldChore.AssignedTo, currentUser.ID)
 	}()
 
 	// Broadcast real-time chore update event
@@ -1026,6 +1230,21 @@ func (h *Handler) inheritProjectPrivacy(c *gin.Context, choreReq *ChoreReq, user
 		return nil
 	}
 
+	if project.Visibility() == pModel.ProjectVisibilityMembers {
+		// A shared project's audience is its owner plus the selected members: any
+		// of them can be assigned, nobody else. "Anyone" (no assignees) stays as it
+		// is and rotates and notifies within that audience only.
+		for _, assignee := range choreReq.Assignees {
+			if !project.CanView(assignee.UserID) {
+				return chRepo.ErrAssigneeOutsideProject
+			}
+		}
+		if choreReq.AssignedTo != nil && *choreReq.AssignedTo != 0 && !project.CanView(*choreReq.AssignedTo) {
+			return chRepo.ErrAssigneeOutsideProject
+		}
+		return nil
+	}
+
 	for _, assignee := range choreReq.Assignees {
 		if assignee.UserID != project.CreatedBy {
 			return errors.New("chores in a private project can only be assigned to its owner")
@@ -1051,6 +1270,15 @@ func dueDatesDiffer(oldDueDate, newDueDate *time.Time) bool {
 		return oldDueDate != newDueDate
 	}
 	return !oldDueDate.Equal(*newDueDate)
+}
+
+// isBeforeCompletionWindow reports whether completedDate is earlier than the chore's
+// completion window allows. A chore without a due date has no window to be early for.
+func isBeforeCompletionWindow(chore *chModel.Chore, completedDate time.Time) bool {
+	if chore.CompletionWindow == nil || chore.NextDueDate == nil {
+		return false
+	}
+	return completedDate.UTC().Before(chore.NextDueDate.UTC().Add(-time.Hour * time.Duration(*chore.CompletionWindow)))
 }
 
 func (h *Handler) deleteChoreFiles(ctx *gin.Context, choreID int) {
@@ -1102,29 +1330,28 @@ func (h *Handler) cleanUpUnreferencedFiles(ctx *gin.Context, userID int, entityT
 }
 
 func handleThingAssociation(choreReq ChoreReq, savedChore *chModel.Chore, h *Handler, c *gin.Context, currentUser *uModel.User) bool {
+	status, response := associateThing(choreReq, savedChore, h, c, currentUser)
+	if response != nil {
+		c.JSON(status, response)
+		return true
+	}
+	return false
+}
+
+func associateThing(choreReq ChoreReq, savedChore *chModel.Chore, h *Handler, c *gin.Context, currentUser *uModel.User) (int, gin.H) {
 	if choreReq.ThingTrigger != nil {
 		thing, err := h.tRepo.GetThingByID(c, choreReq.ThingTrigger.ID)
 		if err != nil {
-			c.JSON(500, gin.H{
-				"error": "Error getting thing",
-			})
-			return true
+			return 500, gin.H{"error": "Error getting thing"}
 		}
 		if thing.UserID != currentUser.ID {
-			c.JSON(403, gin.H{
-				"error": "You are not allowed to trigger this thing",
-			})
-			return true
+			return 403, gin.H{"error": "You are not allowed to trigger this thing"}
 		}
 		if err := h.tRepo.AssociateThingWithChore(c, choreReq.ThingTrigger.ID, savedChore.ID, choreReq.ThingTrigger.TriggerState, choreReq.ThingTrigger.Condition); err != nil {
-			c.JSON(500, gin.H{
-				"error": "Error associating thing with chore",
-			})
-			return true
+			return 500, gin.H{"error": "Error associating thing with chore"}
 		}
-
 	}
-	return false
+	return 200, nil
 }
 
 // DeleteChore godoc
@@ -1316,7 +1543,7 @@ func (h *Handler) UpdateAssignee(c *gin.Context) {
 		})
 		return
 	}
-	if err := chore.CanEdit(currentUser.ID, circleUsers, &assigneeReq.UpdatedAt); err != nil {
+	if err := chore.CanDelegate(currentUser.ID, circleUsers, &assigneeReq.UpdatedAt); err != nil {
 		c.JSON(403, gin.H{
 			"error": fmt.Sprintf("You cannot edit this chore: %s", err.Error()),
 		})
@@ -1336,22 +1563,32 @@ func (h *Handler) UpdateAssignee(c *gin.Context) {
 		return
 	}
 
+	// Respond with the chore as it is now, not as it was before the update,
+	// otherwise the client keeps showing the previous assignee (#848).
+	updatedChore, err := h.choreRepo.GetChore(c, id, currentUser.ID, currentUser.CircleID)
+	if err != nil {
+		logger.Error("Failed to retrieve updated chore", "error", err, "choreID", id)
+		c.JSON(500, gin.H{
+			"error": "Failed to retrieve chore",
+		})
+		return
+	}
+
+	h.nPlanner.GenerateChoreNotifications(c, updatedChore, chore.AssignedTo, currentUser.ID)
+
 	// Broadcast real-time assignee update event
 	if h.realTimeService != nil {
-		updatedChore, err := h.choreRepo.GetChore(c, id, currentUser.ID, currentUser.CircleID)
-		if err == nil {
-			broadcaster := h.realTimeService.GetEventBroadcaster()
-			changes := map[string]interface{}{
-				"assignedTo": assigneeReq.Assignee,
-				"updatedBy":  currentUser.ID,
-				"updatedAt":  assigneeReq.UpdatedAt,
-			}
-			broadcaster.BroadcastChoreUpdated(updatedChore, &currentUser.User, changes, nil)
+		broadcaster := h.realTimeService.GetEventBroadcaster()
+		changes := map[string]interface{}{
+			"assignedTo": assigneeReq.Assignee,
+			"updatedBy":  currentUser.ID,
+			"updatedAt":  assigneeReq.UpdatedAt,
 		}
+		broadcaster.BroadcastChoreUpdated(updatedChore, &currentUser.User, changes, nil)
 	}
 
 	c.JSON(200, gin.H{
-		"res": chore,
+		"res": updatedChore,
 	})
 }
 
@@ -1422,6 +1659,9 @@ func (h *Handler) StartChore(c *gin.Context) {
 		c.JSON(500, gin.H{
 			"error": "Failed to retrieve chore",
 		})
+		return
+	}
+	if !h.impersonationGuard(c, chore, actualUser, effectiveUser, hasImpersonation) {
 		return
 	}
 	if !validateActionVersion(c, "start", chore, req.ActionOptions) {
@@ -1596,6 +1836,9 @@ func (h *Handler) PauseChore(c *gin.Context) {
 		c.JSON(500, gin.H{
 			"error": "Failed to retrieve chore",
 		})
+		return
+	}
+	if !h.impersonationGuard(c, chore, actualUser, effectiveUser, hasImpersonation) {
 		return
 	}
 	if !validateActionVersion(c, "pause", chore, req.ActionOptions) {
@@ -1871,6 +2114,9 @@ func (h *Handler) SkipChore(c *gin.Context) {
 		})
 		return
 	}
+	if !h.impersonationGuard(c, chore, actualUser, effectiveUser, hasImpersonation) {
+		return
+	}
 
 	completedDate := time.Now().UTC()
 	if chore.NextDueDate != nil {
@@ -1902,6 +2148,7 @@ func (h *Handler) SkipChore(c *gin.Context) {
 		t := req.ActionOptions.CreatedAt.UTC()
 		skippedAt = &t
 	}
+	setRotationAdvanceSlots(c, chore, nextDueDate)
 	if err := h.choreRepo.SkipChore(c, chore, effectiveUser.ID, nextDueDate, nextAssignedTo, skippedAt); err != nil {
 		c.JSON(500, gin.H{
 			"error": "Error completing chore",
@@ -2096,6 +2343,14 @@ func (h *Handler) ArchiveChore(c *gin.Context) {
 		return
 	}
 
+	// The repository only checks authorship; a creator who lost sight of the chore
+	// (e.g. removed from a shared project) must not be able to change it anymore.
+	if _, err := h.choreRepo.GetChore(c, id, currentUser.ID, currentUser.CircleID); err != nil {
+		c.JSON(404, gin.H{
+			"error": "Chore not found",
+		})
+		return
+	}
 	err = h.choreRepo.ArchiveChore(c, id, currentUser.ID, currentUser.CircleID)
 
 	if err != nil {
@@ -2157,6 +2412,14 @@ func (h *Handler) UnarchiveChore(c *gin.Context) {
 		logger.Error("Failed to get current user from authentication context")
 		c.JSON(401, gin.H{
 			"error": "Authentication failed",
+		})
+		return
+	}
+	// The repository only checks authorship; a creator who lost sight of the chore
+	// (e.g. removed from a shared project) must not be able to change it anymore.
+	if _, err := h.choreRepo.GetChore(c, id, currentUser.ID, currentUser.CircleID); err != nil {
+		c.JSON(404, gin.H{
+			"error": "Chore not found",
 		})
 		return
 	}
@@ -2276,6 +2539,9 @@ func (h *Handler) CompleteChore(c *gin.Context) {
 		})
 		return
 	}
+	if !h.impersonationGuard(c, chore, actualUser, effectiveUser, hasImpersonation) {
+		return
+	}
 	if !validateActionVersion(c, "complete", chore, req.ActionOptions) {
 		return
 	}
@@ -2297,13 +2563,11 @@ func (h *Handler) CompleteChore(c *gin.Context) {
 	}
 
 	// confirm that the chore in completion window:
-	if chore.CompletionWindow != nil {
-		if completedDate.UTC().Before(chore.NextDueDate.UTC().Add(-time.Hour * time.Duration(*chore.CompletionWindow))) {
-			c.JSON(400, gin.H{
-				"error": "Chore is out of completion window",
-			})
-			return
-		}
+	if isBeforeCompletionWindow(chore, completedDate) {
+		c.JSON(400, gin.H{
+			"error": "Chore is out of completion window",
+		})
+		return
 	}
 
 	if req.CompletedBy != nil {
@@ -2311,6 +2575,14 @@ func (h *Handler) CompleteChore(c *gin.Context) {
 		// Use actualUser for authorization since this is an admin function
 		ok := authorizeChoreCompletionForUser(h, c, actualUser, req.CompletedBy)
 		if !ok {
+			return
+		}
+		// Credit only people who can see the chore: a completion (and its points)
+		// must not be attributed to somebody outside a restricted project.
+		if chore.Project != nil && chore.Project.IsPrivate && !chore.Project.CanView(*req.CompletedBy) {
+			c.JSON(403, gin.H{
+				"error": "The selected user cannot see this task",
+			})
 			return
 		}
 		completedBy = *req.CompletedBy
@@ -2325,7 +2597,7 @@ func (h *Handler) CompleteChore(c *gin.Context) {
 			})
 			return
 		}
-		nextDueDate, err = scheduleAdaptiveNextDueDate(chore, completedDate, history)
+		nextDueDate, err = scheduleAdaptiveNextDueDate(c, chore, completedDate, history)
 		if err != nil {
 			logging.FromContext(c).Error("Failed to schedule next due date", "error", err)
 			c.JSON(500, gin.H{
@@ -2390,6 +2662,10 @@ func (h *Handler) CompleteChore(c *gin.Context) {
 			broadcaster.BroadcastChoreUpdated(updatedChore, &effectiveUser.User, changes, note)
 		}
 
+		// updatedChore, not chore: the reloaded row carries the status and
+		// relations the recipients are decided from.
+		h.notifyApproversOfPendingApproval(c, updatedChore, &effectiveUser.User, circleUsers)
+
 		c.JSON(200, gin.H{
 			"res":     updatedChore,
 			"message": "Chore completion submitted for approval",
@@ -2397,6 +2673,7 @@ func (h *Handler) CompleteChore(c *gin.Context) {
 		return
 	}
 
+	setRotationAdvanceSlots(c, chore, nextDueDate)
 	nextAssignedTo, err := checkNextAssignee(chore, choreHistory, completedBy, circleUsers)
 	if err != nil {
 		logging.FromContext(c).Error("Failed to check next assignee", "error", err)
@@ -2428,7 +2705,7 @@ func (h *Handler) CompleteChore(c *gin.Context) {
 
 	// 	h.notifier.SendChoreCompletion(c, chore, effectiveUser)
 	// }()
-	h.nPlanner.GenerateNotifications(c, updatedChore)
+	h.nPlanner.GenerateChoreNotifications(c, updatedChore, chore.AssignedTo, completedBy)
 	h.eventProducer.ChoreCompleted(c, effectiveUser.WebhookURL, chore, &effectiveUser.User)
 	if h.realTimeService != nil {
 		broadcaster := h.realTimeService.GetEventBroadcaster()
@@ -3050,6 +3327,9 @@ func (h *Handler) UpdateSubtaskCompletedAt(c *gin.Context) {
 		})
 		return
 	}
+	if !h.impersonationGuard(c, chore, actualUser, effectiveUser, hasImpersonation) {
+		return
+	}
 	circleUsers, err := h.circleRepo.GetCircleUsers(c, actualUser.CircleID)
 	if err != nil {
 		logger.Error("Failed to retrieve circle users", "error", err)
@@ -3086,7 +3366,12 @@ func (h *Handler) UpdateSubtaskCompletedAt(c *gin.Context) {
 
 	}
 
-	h.eventProducer.SubtaskUpdated(c, effectiveUser.WebhookURL,
+	webhookURL := effectiveUser.WebhookURL
+	if chore.Project != nil && chore.Project.IsPrivate {
+		// Restricted projects never reach the circle-wide webhook.
+		webhookURL = nil
+	}
+	h.eventProducer.SubtaskUpdated(c, webhookURL,
 		&stModel.SubTask{
 			ID:          req.ID,
 			ChoreID:     req.ChoreID,
@@ -3574,7 +3859,7 @@ func (h *Handler) ApproveChore(c *gin.Context) {
 			})
 			return
 		}
-		nextDueDate, err = scheduleAdaptiveNextDueDate(chore, completedDate, allHistory)
+		nextDueDate, err = scheduleAdaptiveNextDueDate(c, chore, completedDate, allHistory)
 		if err != nil {
 			c.JSON(500, gin.H{
 				"error": "Error scheduling next due date",
@@ -3591,6 +3876,7 @@ func (h *Handler) ApproveChore(c *gin.Context) {
 		}
 	}
 
+	setRotationAdvanceSlots(c, chore, nextDueDate)
 	nextAssignedTo, err := checkNextAssignee(chore, allHistory, completedBy, circleUsers)
 	if err != nil {
 		c.JSON(500, gin.H{
@@ -3620,7 +3906,7 @@ func (h *Handler) ApproveChore(c *gin.Context) {
 		h.stRepo.ResetSubtasksCompletion(c, updatedChore.ID)
 	}
 
-	h.nPlanner.GenerateNotifications(c, updatedChore)
+	h.nPlanner.GenerateChoreNotifications(c, updatedChore, chore.AssignedTo, currentUser.ID)
 	h.eventProducer.ChoreCompleted(c, currentUser.WebhookURL, chore, &currentUser.User)
 
 	// Broadcast real-time chore approved event
@@ -3999,6 +4285,29 @@ func (h *Handler) updateTimer(c *gin.Context) { // TODO: Not used in Routes
 	})
 }
 
+// impersonationGuard keeps an admin or manager who acts as another member
+// (X-Impersonate-User-ID) from reaching into a chore they could not see
+// themselves, e.g. one in a project that is private to or shared with the
+// impersonated user only. Managing a sub-account stays possible: a parent may
+// act for their own child. Writes a 403 and returns false when blocked.
+func (h *Handler) impersonationGuard(c *gin.Context, chore *chModel.Chore, actualUser, effectiveUser *uModel.UserDetails, hasImpersonation bool) bool {
+	if !hasImpersonation || actualUser == nil || effectiveUser == nil || actualUser.ID == effectiveUser.ID {
+		return true
+	}
+	if effectiveUser.ParentUserID != nil && *effectiveUser.ParentUserID == actualUser.ID {
+		return true
+	}
+	if _, err := h.choreRepo.GetChore(c, chore.ID, actualUser.ID, actualUser.CircleID); err == nil {
+		return true
+	}
+	logging.FromContext(c).Warn("Impersonation into a chore the actual user cannot see was blocked",
+		"actualUserID", actualUser.ID, "impersonatedUserID", effectiveUser.ID, "choreID", chore.ID)
+	c.JSON(403, gin.H{
+		"error": "You are not allowed to act on this chore on behalf of another user",
+	})
+	return false
+}
+
 func checkNextAssignee(chore *chModel.Chore, choresHistory []*chModel.ChoreHistory, performerID int, circleUsers []*circle.UserCircleDetail) (*int, error) {
 	// copy the history to avoid modifying the original:
 	history := make([]*chModel.ChoreHistory, len(choresHistory))
@@ -4018,6 +4327,17 @@ func checkNextAssignee(chore *chModel.Chore, choresHistory []*chModel.ChoreHisto
 				UserID:  circleUser.UserID,
 			})
 		}
+	}
+	// In a restricted project only its audience may be picked, so "Anyone" means
+	// anyone who can see the project, and a stale assignee never gets a turn.
+	if chore.Project != nil && chore.Project.IsPrivate {
+		visible := make([]chModel.ChoreAssignees, 0, len(assignees))
+		for _, assignee := range assignees {
+			if chore.Project.CanView(assignee.UserID) {
+				visible = append(visible, assignee)
+			}
+		}
+		assignees = visible
 	}
 
 	assigneesMap := map[int]bool{}
@@ -4120,32 +4440,57 @@ func checkNextAssignee(chore *chModel.Chore, choresHistory []*chModel.ChoreHisto
 			nextAssignee = chore.AssignedTo
 		}
 	case chModel.AssignmentStrategyRoundRobin:
-		if len(assignees) == 0 {
+		order := assignmentRotationOrder(assignees, chore.AssignmentRotation)
+		if len(order) == 0 {
 			return chore.AssignedTo, fmt.Errorf("no assignees available")
 		}
 
-		// Find current assignee index
 		currentIndex := -1
-		for i, assignee := range assignees {
-			if chore.AssignedTo != nil && assignee.UserID == *chore.AssignedTo {
+		for i, assigneeID := range order {
+			if chore.AssignedTo != nil && assigneeID == *chore.AssignedTo {
 				currentIndex = i
 				break
 			}
 		}
 
-		// If current assignee is not found, start from the beginning
-		var assigneeID int
-		if currentIndex == -1 {
-			assigneeID = assignees[0].UserID
-		} else {
-			nextIndex := (currentIndex + 1) % len(assignees)
-			assigneeID = assignees[nextIndex].UserID
+		assigneeID := order[0]
+		if currentIndex >= 0 {
+			assigneeID = order[(currentIndex+1)%len(order)]
 		}
 		nextAssignee = &assigneeID
 	default:
 		return chore.AssignedTo, fmt.Errorf("invalid assign strategy")
 	}
 	return nextAssignee, nil
+}
+
+func assignmentRotationOrder(assignees []chModel.ChoreAssignees, rotation *chModel.AssignmentRotation) []int {
+	eligible := make(map[int]struct{}, len(assignees))
+	for _, assignee := range assignees {
+		eligible[assignee.UserID] = struct{}{}
+	}
+	order := make([]int, 0, len(eligible))
+	seen := make(map[int]struct{}, len(eligible))
+	if rotation != nil {
+		for _, id := range rotation.Order {
+			if _, ok := eligible[id]; !ok {
+				continue
+			}
+			if _, duplicate := seen[id]; duplicate {
+				continue
+			}
+			seen[id] = struct{}{}
+			order = append(order, id)
+		}
+	}
+	for _, assignee := range assignees {
+		if _, ok := seen[assignee.UserID]; ok {
+			continue
+		}
+		seen[assignee.UserID] = struct{}{}
+		order = append(order, assignee.UserID)
+	}
+	return order
 }
 
 func remove(s []chModel.ChoreAssignees, i int) []chModel.ChoreAssignees {
@@ -4168,6 +4513,7 @@ func indexOf(arr []chModel.ChoreAssignees, value int) int {
 
 // region: request models
 type NudgeRequest struct {
+	Delivery     string `json:"delivery,omitempty" binding:"omitempty,oneof=push telegram"`
 	AllAssignees bool   `json:"all_assignees"`     // If true, send to all assignees; if false, send to current assignee
 	Message      string `json:"message,omitempty"` // Optional custom message
 }
@@ -4222,6 +4568,11 @@ func (h *Handler) SendNudgeNotification(c *gin.Context) {
 	if err != nil {
 		log.Error("Chore not found or access denied", "error", err, "choreID", choreID)
 		c.JSON(http.StatusNotFound, gin.H{"error": "Chore not found"})
+		return
+	}
+
+	if req.Delivery == "telegram" {
+		h.sendTelegramNudge(c, chore, currentUser, req)
 		return
 	}
 
@@ -4291,50 +4642,102 @@ func (h *Handler) SendNudgeNotification(c *gin.Context) {
 	c.JSON(http.StatusOK, response)
 }
 
+// notifyApproversOfPendingApproval tells the admins and managers who can act on
+// a completion that it is waiting for approval. Approvers tied to the task (its
+// creator or an assignee) are preferred; if none of them can approve, every
+// admin and manager in the circle is notified so the request is not left
+// stranded. Failures are logged only: the submission already succeeded.
+//
+// This is the only pending-approval notification path, so each approver hears
+// about it exactly once: registered devices get an immediate push, and a
+// configured legacy target (Telegram/Discord/Pushover, or FCM when the user has
+// no devices) gets a queued row -- the same no-double-push split
+// NotificationPlanner's assignment delivery uses.
+func (h *Handler) notifyApproversOfPendingApproval(c context.Context, chore *chModel.Chore, submittedBy *uModel.User, circleUsers []*circle.UserCircleDetail) {
+	approvers := pendingApprovalRecipients(chore, submittedBy, circleUsers)
+	if len(approvers) == 0 {
+		return
+	}
+
+	submitterName := submittedBy.DisplayName
+	if submitterName == "" {
+		submitterName = submittedBy.Username
+	}
+
+	h.dispatcher.NotifyUsers(c, dispatch.Request{
+		EventType: nps.EventTypeOnPendingApproval,
+		CircleID:  chore.CircleID,
+		ChoreID:   chore.ID,
+		Subject:   chore.Name,
+		PushTitle: "Approval Needed",
+		PushBody:  fmt.Sprintf("%s completed '%s' and is waiting for your approval", submitterName, chore.Name),
+		PushData: map[string]string{
+			"type":         "chore_pending_approval",
+			"chore_id":     fmt.Sprintf("%d", chore.ID),
+			"chore_name":   chore.Name,
+			"from_user_id": fmt.Sprintf("%d", submittedBy.ID),
+			"from_user":    submitterName,
+		},
+		Text:             fmt.Sprintf("%s marked \"%s\" done — needs your approval", submitterName, chore.Name),
+		IdempotencyScope: "approval",
+	}, approvers)
+}
+
+// pendingApprovalRecipients picks who is told about a completion waiting for
+// approval: active admins and managers tied to the task (its creator or an
+// assignee), or every active admin and manager when none of those can approve.
+// Only people who can see the chore count, so its name never reaches anyone
+// outside a private chore or a restricted project, who could not approve it
+// anyway -- using the same visibility rule as the notification planner, which
+// also fails closed when the chore's project was not loaded.
+func pendingApprovalRecipients(chore *chModel.Chore, submittedBy *uModel.User, circleUsers []*circle.UserCircleDetail) []*circle.UserCircleDetail {
+	relatedToChore := map[int]bool{chore.CreatedBy: true}
+	if chore.AssignedTo != nil {
+		relatedToChore[*chore.AssignedTo] = true
+	}
+	for _, assignee := range chore.Assignees {
+		relatedToChore[assignee.UserID] = true
+	}
+
+	related := make([]*circle.UserCircleDetail, 0, len(circleUsers))
+	fallback := make([]*circle.UserCircleDetail, 0, len(circleUsers))
+	seen := make(map[int]bool, len(circleUsers))
+	for _, user := range circleUsers {
+		if user.UserID == submittedBy.ID || !user.IsActive || !user.IsManagerOrAdmin() || seen[user.UserID] {
+			continue
+		}
+		if !nps.CanReceiveChore(chore, user.UserID, circleUsers) {
+			continue
+		}
+		seen[user.UserID] = true
+		fallback = append(fallback, user)
+		if relatedToChore[user.UserID] {
+			related = append(related, user)
+		}
+	}
+
+	if len(related) > 0 {
+		return related
+	}
+	return fallback
+}
+
 func (h *Handler) sendNudgeToUser(c context.Context, userID int, chore *chModel.Chore, fromUser *uModel.UserDetails, customMessage string) (int, error) {
-	// Get all active device tokens for the target user
 	deviceTokens, err := h.deviceRepo.GetActiveDeviceTokens(c, userID)
 	if err != nil {
 		return 0, fmt.Errorf("failed to get device tokens: %w", err)
 	}
-
 	if len(deviceTokens) == 0 {
 		return 0, nil // No devices, but not an error
 	}
 
-	// Extract FCM tokens
-	fcmTokens := make([]string, 0, len(deviceTokens))
-	for _, deviceToken := range deviceTokens {
-		if deviceToken.Token != "" {
-			fcmTokens = append(fcmTokens, deviceToken.Token)
-		}
-	}
-
-	if len(fcmTokens) == 0 {
-		return 0, nil // No valid FCM tokens, but not an error
-	}
-
-	// Prepare notification content
 	message := customMessage
 	if message == "" {
 		message = fmt.Sprintf("👋 %s nudged you about '%s'", fromUser.DisplayName, chore.Name)
 	}
 
-	title := "Gentle Nudge"
-
-	// Send FCM notification to all devices
-	err = h.sendNudgeToDevices(c, fcmTokens, title, message, chore, fromUser)
-	if err != nil {
-		return 0, fmt.Errorf("failed to send FCM notifications: %w", err)
-	}
-
-	return len(fcmTokens), nil
-}
-
-func (h *Handler) sendNudgeToDevices(c context.Context, fcmTokens []string, title, message string, chore *chModel.Chore, fromUser *uModel.UserDetails) error {
-	// Create FCM payload
 	payload := fcmService.FCMNotificationPayload{
-		Title: title,
+		Title: "Gentle Nudge",
 		Body:  message,
 		Data: map[string]string{
 			"type":         "nudge",
@@ -4345,29 +4748,11 @@ func (h *Handler) sendNudgeToDevices(c context.Context, fcmTokens []string, titl
 		},
 	}
 
-	// Get FCM notifier from the main notifier
-	if h.notifier.FCM == nil {
-		return fmt.Errorf("FCM notifier not available")
-	}
-
-	// Send multicast notification
-	response, err := h.notifier.FCM.SendMulticast(c, fcmTokens, payload)
+	sent, err := h.pushSender.SendToDeviceTokens(c, "nudge", deviceTokens, payload)
 	if err != nil {
-		return fmt.Errorf("failed to send multicast notification: %w", err)
+		return 0, fmt.Errorf("failed to send nudge notifications: %w", err)
 	}
-
-	// Log any failures
-	if response.FailureCount > 0 {
-		for i, result := range response.Responses {
-			if !result.Success {
-				logging.FromContext(c).Warn("Failed to send notification to token",
-					"token_index", i,
-					"error", result.Error)
-			}
-		}
-	}
-
-	return nil
+	return sent, nil
 }
 
 // UndoChore godoc
@@ -4566,6 +4951,7 @@ func Routes(router *gin.Engine, h *Handler, multiAuthMiddleware *auth.MultiAuthM
 		choresRoutes.PUT("/", h.EditChore)
 		choresRoutes.PUT("/:id/priority", h.UpdatePriority)
 		choresRoutes.POST("/", h.CreateChore)
+		choresRoutes.POST("/bulk", h.BulkCreateChores)
 		choresRoutes.GET("/:id", h.GetChore)
 		choresRoutes.PUT("/:id/subtask", h.UpdateSubtaskCompletedAt)
 		choresRoutes.GET("/:id/details", h.GetChoreDetail)
@@ -4590,4 +4976,23 @@ func Routes(router *gin.Engine, h *Handler, multiAuthMiddleware *auth.MultiAuthM
 		choresRoutes.POST("/:id/nudge", h.SendNudgeNotification)
 		choresRoutes.POST("/:id/undo", h.UndoChore)
 	}
+}
+
+func (h *Handler) validateCompletionActions(c *gin.Context, actions *[]chModel.CompletionAction, ownerID int) error {
+	if actions == nil {
+		return nil
+	}
+	if len(*actions) > 20 {
+		return fmt.Errorf("A task can have at most 20 completion actions")
+	}
+	for _, action := range *actions {
+		thing, err := h.tRepo.GetThingByID(c, action.ThingID)
+		if err != nil || thing.UserID != ownerID {
+			return fmt.Errorf("Completion action Thing must belong to the task owner")
+		}
+		if _, err := action.NextState(thing); err != nil {
+			return err
+		}
+	}
+	return nil
 }

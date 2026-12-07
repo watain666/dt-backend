@@ -39,3 +39,24 @@ func TestResourceExposesDisablePasswordAuth(t *testing.T) {
 		}
 	}
 }
+
+func TestResourceExposesTelegramNudgeCapability(t *testing.T) {
+	for _, token := range []string{"", "configured-test-token"} {
+		cfg := &config.Config{}
+		cfg.Telegram.Token = token
+		h := NewHandler(cfg)
+		r := gin.New()
+		r.GET("/resource", h.getResource)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/resource", nil))
+		var body struct {
+			Enabled bool `json:"telegram_nudge_enabled"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body.Enabled != (token != "") {
+			t.Fatal("incorrect Telegram capability")
+		}
+	}
+}

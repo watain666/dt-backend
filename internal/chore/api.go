@@ -1,6 +1,7 @@
 package chore
 
 import (
+	"errors"
 	"strconv"
 	"strings"
 	"time"
@@ -131,9 +132,15 @@ func (h *API) CreateChore(c *gin.Context) {
 	}
 
 	if choreRequest.ProjectID != nil {
-		// check if the specified project exists
-		if proj, _ := h.pjRepo.GetProjectByID(c, *choreRequest.ProjectID, user.CircleID); proj == nil {
+		// The project must exist and be visible to the API user; a project the user
+		// can't see is reported as missing so its existence does not leak.
+		proj, _ := h.pjRepo.GetProjectByID(c, *choreRequest.ProjectID, user.CircleID)
+		if proj == nil || !proj.CanView(user.ID) {
 			c.JSON(400, gin.H{"error": "Specified project not found"})
+			return
+		}
+		if proj.IsPrivate && !proj.CanView(createdBy) {
+			c.JSON(400, gin.H{"error": chRepo.ErrAssigneeOutsideProject.Error()})
 			return
 		}
 	}
@@ -147,16 +154,21 @@ func (h *API) CreateChore(c *gin.Context) {
 		// Frequency:                choreRequest.Frequency,
 		AssignStrategy: chModel.AssignmentStrategyRandom,
 		AssignedTo:     &createdBy,
-		Assignees:      []chModel.ChoreAssignees{{UserID: createdBy}},
 		Description:    choreRequest.Description,
 		NextDueDate:    nextDueDate,
 		CreatedAt:      time.Now().UTC(),
 		ProjectID:      choreRequest.ProjectID,
 	}
 
-	id, err := h.choreRepo.CreateChore(c, chore)
+	// Same path as the app: takes the project's lock, inherits its privacy and keeps
+	// the assignee inside a restricted project's audience.
+	id, err := h.choreRepo.CreateChoreWithAssignees(c, chore, []int{createdBy}, user.ID)
 	if err != nil {
 		log.Errorw("chore.api.CreateChore failed to create chore", "error", err)
+		if errors.Is(err, chRepo.ErrAssigneeOutsideProject) || errors.Is(err, chRepo.ErrSectionOutsideProject) {
+			c.JSON(400, gin.H{"error": err.Error()})
+			return
+		}
 		c.JSON(500, gin.H{"error": "Error creating chore"})
 		return
 	}
@@ -207,11 +219,11 @@ func (h *API) UpdateChore(c *gin.Context) {
 		c.JSON(500, gin.H{"error": "Failed to get circle members"})
 		return
 	}
-	// Check if user owns this chore
-	now := time.Now().UTC()
-	if err := existingChore.CanEdit(user.ID, circleUsers, &now); err != nil {
-		log.Debugw("chore.api.UpdateChore user does not own chore", "userID", user.ID, "choreCreatedBy", existingChore.CreatedBy)
-		c.JSON(403, gin.H{"error": "You can only update your own chores"})
+	// Match external API delete permissions. Partial updates do not supply a
+	// client updatedAt value, so the web editor's stale-data check does not apply.
+	if existingChore.CreatedBy != user.ID && !user.IsAdminOrManager(circleUsers) {
+		log.Debugw("chore.api.UpdateChore edit denied", "userID", user.ID, "circleID", user.CircleID, "choreCreatedBy", existingChore.CreatedBy)
+		c.JSON(403, gin.H{"error": "Only the chore creator or a circle admin/manager can update this chore"})
 		return
 	}
 
@@ -326,14 +338,12 @@ func (h *API) CompleteChore(c *gin.Context) {
 	}
 
 	// confirm that the chore in completion window:
-	if chore.CompletionWindow != nil {
-		if completedDate.Before(chore.NextDueDate.Add(time.Hour * time.Duration(-*chore.CompletionWindow))) {
-			log.Debugw("chore.api.CompleteChore chore is in completion window", "choreID", choreID, "completionWindow", chore.CompletionWindow)
-			c.JSON(400, gin.H{
-				"error": "Chore is out of completion window",
-			})
-			return
-		}
+	if isBeforeCompletionWindow(chore, completedDate) {
+		log.Debugw("chore.api.CompleteChore chore is in completion window", "choreID", choreID, "completionWindow", chore.CompletionWindow)
+		c.JSON(400, gin.H{
+			"error": "Chore is out of completion window",
+		})
+		return
 	}
 
 	var nextDueDate *time.Time
@@ -345,7 +355,7 @@ func (h *API) CompleteChore(c *gin.Context) {
 			})
 			return
 		}
-		nextDueDate, err = scheduleAdaptiveNextDueDate(chore, completedDate, history)
+		nextDueDate, err = scheduleAdaptiveNextDueDate(c, chore, completedDate, history)
 		if err != nil {
 			log.Debugw("chore.api.CompleteChore failed to schedule adaptive next due date", "error", err)
 
@@ -373,6 +383,7 @@ func (h *API) CompleteChore(c *gin.Context) {
 		return
 	}
 
+	setRotationAdvanceSlots(c, chore, nextDueDate)
 	nextAssignedTo, err := checkNextAssignee(chore, choreHistory, performer, circleUsers)
 	if err != nil {
 		log.Debugw("chore.api.CompleteChore failed to check next assignee", "error", err)
@@ -433,8 +444,15 @@ func (h *API) DeleteChore(c *gin.Context) {
 		return
 	}
 	if chore.CreatedBy != currentUser.ID {
-		c.JSON(403, gin.H{"error": "You can only delete your own chores"})
-		return
+		circleUsers, err := h.circleRepo.GetCircleUsers(c, currentUser.CircleID)
+		if err != nil {
+			c.JSON(500, gin.H{"error": "Failed to get circle members"})
+			return
+		}
+		if !currentUser.IsAdminOrManager(circleUsers) {
+			c.JSON(403, gin.H{"error": "Only the chore creator or a circle admin/manager can delete this chore"})
+			return
+		}
 	}
 	if _, err := h.choreRepo.DeleteChore(c, choreID); err != nil {
 		c.JSON(500, gin.H{"error": "Failed to delete chore"})

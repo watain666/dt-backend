@@ -2,8 +2,10 @@ package chore
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
@@ -24,7 +26,9 @@ func newTestChoreRepo(t *testing.T) (*ChoreRepository, *gorm.DB) {
 	t.Helper()
 
 	dbPath := filepath.Join(t.TempDir(), "test_chores.db")
-	db, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{})
+	db, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{
+		NowFunc: func() time.Time { return time.Now().UTC() },
+	})
 	if err != nil {
 		t.Fatalf("failed to open sqlite: %v", err)
 	}
@@ -234,5 +238,96 @@ func assertAssignees(t *testing.T, db *gorm.DB, choreID int, want []int) {
 		if got[i] != want[i] {
 			t.Fatalf("assignees of chore %d = %v, want %v", choreID, got, want)
 		}
+	}
+}
+
+// The chore view decides whether the delegate target still has to be added to the
+// assignee pool from the details response, so it must carry the assignees (#848).
+func TestGetChoreDetailByIDIncludesAssignees(t *testing.T) {
+	r, db := newTestChoreRepo(t)
+	chore := createChore(t, db, "shared", testOwnerID, false, nil, testOwnerID, testOtherID)
+
+	detail, err := r.GetChoreDetailByID(context.Background(), chore.ID, testCircleID, testOwnerID)
+	if err != nil {
+		t.Fatalf("GetChoreDetailByID failed: %v", err)
+	}
+	got := map[int]bool{}
+	for _, a := range detail.Assignees {
+		got[a.UserID] = true
+	}
+	if len(detail.Assignees) != 2 || !got[testOwnerID] || !got[testOtherID] {
+		t.Errorf("assignees = %+v, want users %d and %d", detail.Assignees, testOwnerID, testOtherID)
+	}
+}
+
+// The chore view resolves the viewer's circle role from the details response to
+// decide whether they may approve or edit, so a missing circleId silently
+// demoted every admin and manager to "no permission" on that screen.
+func TestGetChoreDetailByIDIncludesCircleAndVisibility(t *testing.T) {
+	r, db := newTestChoreRepo(t)
+	project := createProject(t, db, testOwnerID, false)
+	chore := createChore(t, db, "private", testOwnerID, true, &project.ID, testOwnerID)
+
+	detail, err := r.GetChoreDetailByID(context.Background(), chore.ID, testCircleID, testOwnerID)
+	if err != nil {
+		t.Fatalf("GetChoreDetailByID failed: %v", err)
+	}
+	if detail.CircleID != testCircleID {
+		t.Errorf("circleID = %d, want %d", detail.CircleID, testCircleID)
+	}
+	if !detail.IsPrivate {
+		t.Error("isPrivate = false, want true")
+	}
+	if detail.ProjectID == nil || *detail.ProjectID != project.ID {
+		t.Errorf("projectID = %v, want %d", detail.ProjectID, project.ID)
+	}
+}
+
+// A section belongs to exactly one project's board: a chore must never be
+// created in a section another project owns, or in one that does not exist, or
+// it silently disappears from both boards.
+func TestCreateChoreRejectsSectionOutsideItsProject(t *testing.T) {
+	r, db := newTestChoreRepo(t)
+	ctx := context.Background()
+
+	project := createProject(t, db, testOwnerID, false)
+	other := createProject(t, db, testOwnerID, false)
+	foreignSection := &pModel.ProjectSection{ProjectID: other.ID, CircleID: testCircleID, Name: "Theirs", Position: 1}
+	if err := db.Create(foreignSection).Error; err != nil {
+		t.Fatalf("failed to create section: %v", err)
+	}
+	ownSection := &pModel.ProjectSection{ProjectID: project.ID, CircleID: testCircleID, Name: "To Do", Position: 1}
+	if err := db.Create(ownSection).Error; err != nil {
+		t.Fatalf("failed to create section: %v", err)
+	}
+	missingSectionID := foreignSection.ID + ownSection.ID + 1
+
+	newChore := func(projectID *int, sectionID *int) *chModel.Chore {
+		return &chModel.Chore{
+			Name:           "card",
+			CircleID:       testCircleID,
+			CreatedBy:      testOwnerID,
+			ProjectID:      projectID,
+			SectionID:      sectionID,
+			AssignStrategy: chModel.AssignmentStrategyRandom,
+		}
+	}
+
+	for name, chore := range map[string]*chModel.Chore{
+		"another project's section": newChore(&project.ID, &foreignSection.ID),
+		"a section that is gone":    newChore(&project.ID, &missingSectionID),
+		"no project at all":         newChore(nil, &ownSection.ID),
+	} {
+		if _, err := r.CreateChore(ctx, chore); !errors.Is(err, ErrSectionOutsideProject) {
+			t.Errorf("CreateChore with %s: err = %v, want ErrSectionOutsideProject", name, err)
+		}
+		if _, err := r.CreateChoreWithAssignees(ctx, chore, []int{testOwnerID}, testOwnerID); !errors.Is(err, ErrSectionOutsideProject) {
+			t.Errorf("CreateChoreWithAssignees with %s: err = %v, want ErrSectionOutsideProject", name, err)
+		}
+	}
+
+	placed := newChore(&project.ID, &ownSection.ID)
+	if _, err := r.CreateChore(ctx, placed); err != nil {
+		t.Fatalf("CreateChore in its own project's section failed: %v", err)
 	}
 }

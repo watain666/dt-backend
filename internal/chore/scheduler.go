@@ -12,19 +12,118 @@ import (
 	"donetick.com/core/logging"
 )
 
+// scheduleNextDueDate returns the next occurrence of a chore's recurrence,
+// narrowed by its schedule bounds. A nil date means there is no next
+// occurrence, which the repository turns into an archived chore.
 func scheduleNextDueDate(ctx context.Context, chore *chModel.Chore, completedDate time.Time) (*time.Time, error) {
+	next, err := rawNextDueDate(ctx, chore, completedDate)
+	if err != nil || next == nil {
+		return next, err
+	}
+	return applyScheduleBounds(ctx, chore, *next)
+}
+
+// setRotationAdvanceSlots records how many real recurrence slots the engine
+// crossed to reach next. Seasonal bounds may skip many slots; those slots count
+// for scheduled-occurrence rotation even though only one new open occurrence is
+// created.
+func setRotationAdvanceSlots(ctx context.Context, chore *chModel.Chore, next *time.Time) {
+	chore.RotationAdvanceSlots = 1
+	if chore.AssignmentRotation == nil || chore.AssignmentRotation.Mode != chModel.AssignmentRotationModeScheduledOccurrences || chore.NextDueDate == nil || next == nil {
+		return
+	}
+	candidate := *chore.NextDueDate
+	slots := 0
+	for slots < 10000 {
+		advanced, err := rawNextDueDate(ctx, sequenceStep(chore, candidate), candidate)
+		if err != nil || advanced == nil || !advanced.After(candidate) {
+			return
+		}
+		slots++
+		candidate = *advanced
+		if !candidate.Before(*next) {
+			chore.RotationAdvanceSlots = slots
+			return
+		}
+	}
+}
+
+// applyScheduleBounds returns nil once the stop date has passed, and otherwise
+// keeps advancing through the real recurrence sequence until a candidate falls
+// inside the active period. Advancing through the sequence — rather than
+// snapping to the window boundary — keeps intervals from restarting and
+// monthly/weekday anchors from moving.
+func applyScheduleBounds(ctx context.Context, chore *chModel.Chore, next time.Time) (*time.Time, error) {
+	bounds := chore.FrequencyMetadataV2.Bounds()
+	if bounds == nil || !chModel.SupportsRecurrenceBounds(chore.FrequencyType) {
+		utc := next.UTC()
+		return &utc, nil
+	}
+
+	loc := choreLocation(ctx, chore)
+	stopDay, hasStopDay := bounds.StopDay()
+	// Adaptive has no fixed sequence to walk, and adaptive plus seasonal is
+	// meaningless, so only the stop condition applies to it.
+	clampPeriod := chore.FrequencyType != chModel.FrequencyTypeAdaptive
+
+	candidate := next
+	horizon := next.AddDate(10, 0, 0)
+	for {
+		if hasStopDay && chModel.CivilDay(candidate.In(loc)) > stopDay {
+			return nil, nil
+		}
+		if !clampPeriod || bounds.InActivePeriod(candidate.In(loc)) {
+			utc := candidate.UTC()
+			return &utc, nil
+		}
+
+		advanced, err := rawNextDueDate(ctx, sequenceStep(chore, candidate), candidate)
+		if err != nil {
+			return nil, err
+		}
+		if advanced == nil || !advanced.After(candidate) || advanced.After(horizon) {
+			// Fail open: a chore whose window we cannot reach keeps its
+			// unclamped date rather than being archived.
+			logging.FromContext(ctx).Error("no in-window occurrence found for chore",
+				"chore_id", chore.ID, "next_due_date", next)
+			utc := next.UTC()
+			return &utc, nil
+		}
+		candidate = *advanced
+	}
+}
+
+// sequenceStep anchors a copy of chore at candidate so the next raw occurrence
+// continues the same sequence instead of restarting it from a completion.
+func sequenceStep(chore *chModel.Chore, candidate time.Time) *chModel.Chore {
+	step := *chore
+	step.NextDueDate = &candidate
+	step.IsRolling = false
+	return &step
+}
+
+func rawNextDueDate(ctx context.Context, chore *chModel.Chore, completedDate time.Time) (*time.Time, error) {
 	if chore.FrequencyType == "once" || chore.FrequencyType == "no_repeat" || chore.FrequencyType == "trigger" || chore.FrequencyType == "always" {
 		return nil, nil
 	}
 
+	// Evaluate the whole schedule in the chore's own timezone. Doing the
+	// arithmetic in UTC pins every recurrence to a fixed UTC hour, so the
+	// local time of a chore shifts by an hour on daylight saving transitions
+	// and stays wrong afterwards.
+	// choreLocation falls back to time.UTC when no timezone is configured,
+	// which keeps the behavior unchanged for chores created before
+	// timezones were stored.
+	loc := choreLocation(ctx, chore)
+
 	var baseDate time.Time
 	if chore.NextDueDate != nil {
-		baseDate = chore.NextDueDate.UTC()
+		baseDate = chore.NextDueDate.In(loc)
 	} else {
-		baseDate = completedDate.UTC()
+		baseDate = completedDate.In(loc)
 	}
 	if chore.IsRolling {
-		baseDate = completedDate.UTC()
+		baseDate = completedDate.In(loc)
 	}
 
 	// Handle time-based frequencies, ensure time is in the future
@@ -37,14 +136,18 @@ func scheduleNextDueDate(ctx context.Context, chore *chModel.Chore, completedDat
 
 			// fallback to use the next due date time if available:
 			if chore.NextDueDate != nil {
-				t = chore.NextDueDate.UTC()
+				t = *chore.NextDueDate
 			} else {
 				t = time.Now().UTC()
 			}
 
 		}
-		t = t.UTC()
-		baseDate = time.Date(baseDate.Year(), baseDate.Month(), baseDate.Day(), t.Hour(), t.Minute(), t.Second(), 0, time.UTC)
+		t = t.In(loc)
+		// Note: for the one hour that a DST transition skips or repeats,
+		// time.Date normalises to a neighboring instant. Go does not
+		// guarantee which one, but it does not error either, so a chore
+		// scheduled inside that hour still gets a valid due date.
+		baseDate = time.Date(baseDate.Year(), baseDate.Month(), baseDate.Day(), t.Hour(), t.Minute(), t.Second(), 0, loc)
 	}
 
 	switch chore.FrequencyType {
@@ -85,31 +188,14 @@ func scheduleNextDueDate(ctx context.Context, chore *chModel.Chore, completedDat
 
 		// Default to every_week if no pattern specified
 		if weekPattern == nil || *weekPattern == "" || *weekPattern == "every_week" {
-			// Get timezone for calculations - prefer chore timezone, fallback to UTC
-			var loc *time.Location
-			var err error
-			if chore.FrequencyMetadataV2.Timezone != "" {
-				loc, err = time.LoadLocation(chore.FrequencyMetadataV2.Timezone)
-				if err != nil {
-					log := logging.FromContext(ctx)
-					log.Error("error loading timezone from frequency metadata", "error", err, "timezone", chore.FrequencyMetadataV2.Timezone, "chore_id", chore.ID)
-					loc = time.UTC // fallback to UTC
-				}
-			} else {
-				loc = time.UTC
-			}
-
-			// Convert baseDate to the target timezone for weekday calculations
-			baseDateInTimezone := baseDate.In(loc)
-
-			// Find the next valid day of the week in the target timezone
+			// Find the next valid day of the week in the chore's timezone
 			for i := 1; i <= 7; i++ {
-				nextDueDateInTimezone := baseDateInTimezone.AddDate(0, 0, i)
-				nextDay := strings.ToLower(nextDueDateInTimezone.Weekday().String())
+				nextDueDate := baseDate.AddDate(0, 0, i)
+				nextDay := strings.ToLower(nextDueDate.Weekday().String())
 				for _, day := range chore.FrequencyMetadataV2.Days {
 					if strings.ToLower(*day) == nextDay {
 						// Convert back to UTC for storage
-						nextDueDateUTC := nextDueDateInTimezone.UTC()
+						nextDueDateUTC := nextDueDate.UTC()
 						return &nextDueDateUTC, nil
 					}
 				}
@@ -123,7 +209,8 @@ func scheduleNextDueDate(ctx context.Context, chore *chModel.Chore, completedDat
 			if len(occurrences) == 0 {
 				return nil, fmt.Errorf("week_of_month requires at least one occurrence")
 			}
-			return findNextDueDateForOccurrencePattern(baseDate, chore.FrequencyMetadataV2.Days, occurrences, true)
+			nextDueDate, err := findNextDueDateForOccurrencePattern(baseDate, chore.FrequencyMetadataV2.Days, occurrences, true)
+			return toUTC(nextDueDate, err)
 		}
 
 		// Handle week_of_quarter pattern
@@ -132,7 +219,8 @@ func scheduleNextDueDate(ctx context.Context, chore *chModel.Chore, completedDat
 			if len(occurrences) == 0 {
 				return nil, fmt.Errorf("week_of_quarter requires at least one occurrence")
 			}
-			return findNextDueDateForOccurrencePattern(baseDate, chore.FrequencyMetadataV2.Days, occurrences, false)
+			nextDueDate, err := findNextDueDateForOccurrencePattern(baseDate, chore.FrequencyMetadataV2.Days, occurrences, false)
+			return toUTC(nextDueDate, err)
 		}
 
 		return nil, fmt.Errorf("invalid week pattern: %s", *weekPattern)
@@ -142,7 +230,7 @@ func scheduleNextDueDate(ctx context.Context, chore *chModel.Chore, completedDat
 		// if task due every 15 of jan, and you completed it on the 13 of jan( before the due date ) if we schedule from due date
 		// we will go back to 15 of jan. so we need to pick the highest between the two dates specifically for day of the month
 		if chore.IsRolling && chore.NextDueDate != nil {
-			secondAfterDueDate := chore.NextDueDate.UTC().Add(time.Second)
+			secondAfterDueDate := chore.NextDueDate.In(loc).Add(time.Second)
 			if completedDate.Before(secondAfterDueDate) {
 				baseDate = secondAfterDueDate
 			}
@@ -159,7 +247,7 @@ func scheduleNextDueDate(ctx context.Context, chore *chModel.Chore, completedDat
 		currentMonth := int(baseDate.Month())
 
 		var startFrom int
-		if chore.NextDueDate != nil && baseDate.Month() == chore.NextDueDate.Month() {
+		if chore.NextDueDate != nil && baseDate.Month() == chore.NextDueDate.In(loc).Month() {
 			startFrom = 1
 		}
 
@@ -177,11 +265,13 @@ func scheduleNextDueDate(ctx context.Context, chore *chModel.Chore, completedDat
 				targetDay = lastDayOfMonth
 			}
 
-			nextDueDate = time.Date(nextDueDate.Year(), time.Month(nextMonth), targetDay, nextDueDate.Hour(), nextDueDate.Minute(), 0, 0, time.UTC)
+			nextDueDate = time.Date(nextDueDate.Year(), time.Month(nextMonth), targetDay, nextDueDate.Hour(), nextDueDate.Minute(), 0, 0, loc)
 
 			for _, month := range chore.FrequencyMetadataV2.Months {
 				if strings.EqualFold(*month, time.Month(nextMonth).String()) {
-					return &nextDueDate, nil
+					// Convert back to UTC for storage
+					nextDueDateUTC := nextDueDate.UTC()
+					return &nextDueDateUTC, nil
 				}
 			}
 		}
@@ -190,7 +280,39 @@ func scheduleNextDueDate(ctx context.Context, chore *chModel.Chore, completedDat
 		return nil, fmt.Errorf("invalid frequency type: %s", chore.FrequencyType)
 	}
 
-	return &baseDate, nil
+	// Convert back to UTC for storage
+	baseDateUTC := baseDate.UTC()
+	return &baseDateUTC, nil
+}
+
+// choreLocation returns the time.Location a chore's schedule should be
+// evaluated in. It falls back to UTC when no timezone is configured or when
+// the configured timezone cannot be loaded, which preserves the previous
+// behavior for chores created before timezones were stored.
+func choreLocation(ctx context.Context, chore *chModel.Chore) *time.Location {
+	if chore.FrequencyMetadataV2 == nil || chore.FrequencyMetadataV2.Timezone == "" {
+		return time.UTC
+	}
+	loc, err := time.LoadLocation(chore.FrequencyMetadataV2.Timezone)
+	if err != nil {
+		log := logging.FromContext(ctx)
+		log.Error("error loading timezone from frequency metadata",
+			"error", err,
+			"timezone", chore.FrequencyMetadataV2.Timezone,
+			"chore_id", chore.ID)
+		return time.UTC
+	}
+	return loc
+}
+
+// toUTC normalises a computed due date to UTC for storage, passing through
+// any error unchanged.
+func toUTC(t *time.Time, err error) (*time.Time, error) {
+	if err != nil || t == nil {
+		return t, err
+	}
+	utc := t.UTC()
+	return &utc, nil
 }
 
 // getOccurrences returns the occurrences from metadata, supporting both new and legacy formats
@@ -347,7 +469,15 @@ func isLastOccurrenceInQuarter(date time.Time, weekday time.Weekday) bool {
 
 	return false
 }
-func scheduleAdaptiveNextDueDate(chore *chModel.Chore, completedDate time.Time, history []*chModel.ChoreHistory) (*time.Time, error) {
+func scheduleAdaptiveNextDueDate(ctx context.Context, chore *chModel.Chore, completedDate time.Time, history []*chModel.ChoreHistory) (*time.Time, error) {
+	next, err := rawAdaptiveNextDueDate(chore, completedDate, history)
+	if err != nil || next == nil {
+		return next, err
+	}
+	return applyScheduleBounds(ctx, chore, *next)
+}
+
+func rawAdaptiveNextDueDate(chore *chModel.Chore, completedDate time.Time, history []*chModel.ChoreHistory) (*time.Time, error) {
 
 	history = append([]*chModel.ChoreHistory{
 		{
@@ -413,5 +543,54 @@ func RemoveAssigneeAndReassign(chore *chModel.Chore, userID int) {
 		userID := chore.Assignees[rand.Intn(len(chore.Assignees))].UserID
 		chore.AssignedTo = &userID
 	}
+	chore.UpdatedAt = time.Now().UTC()
+}
+
+// firstDueDateOnSelectedWeekday returns due if it falls on one of days in loc,
+// the chore's location, otherwise the first later selected day at the same
+// wall-clock time.
+func firstDueDateOnSelectedWeekday(due time.Time, days []*string, loc *time.Location) time.Time {
+	dueInTimezone := due.In(loc)
+	for i := 0; i < 7; i++ {
+		candidate := dueInTimezone.AddDate(0, 0, i)
+		weekday := strings.ToLower(candidate.Weekday().String())
+		for _, day := range days {
+			if day != nil && strings.ToLower(*day) == weekday {
+				return candidate.UTC()
+			}
+		}
+	}
+	return due.UTC()
+}
+
+// HandOverToProjectOwner is used when the creator of a chore leaves the circle
+// while the chore sits in a project that is private to or shared with selected
+// members: the chore stays with the project and its owner takes over authorship
+// and the leaving user's assignment, so it neither vanishes nor follows the
+// leaving user into a circle where the project does not exist.
+func HandOverToProjectOwner(chore *chModel.Chore, leavingUserID int, ownerID int) {
+	kept := make([]chModel.ChoreAssignees, 0, len(chore.Assignees))
+	for _, assignee := range chore.Assignees {
+		if assignee.UserID != leavingUserID {
+			kept = append(kept, assignee)
+		}
+	}
+	chore.Assignees = kept
+	if chore.AssignStrategy == chModel.AssignmentStrategyNoAssignee {
+		chore.AssignedTo = nil
+	} else {
+		if len(chore.Assignees) == 0 {
+			chore.Assignees = append(chore.Assignees, chModel.ChoreAssignees{ChoreID: chore.ID, UserID: ownerID})
+		}
+		if chore.AssignedTo == nil || *chore.AssignedTo == leavingUserID {
+			owner := ownerID
+			chore.AssignedTo = &owner
+		}
+	}
+	// Completion actions may only change Things of the chore's owner, and the
+	// leaving user's Things don't carry over to the new one.
+	chore.CompletionActions = nil
+	chore.CreatedBy = ownerID
+	chore.UpdatedBy = ownerID
 	chore.UpdatedAt = time.Now().UTC()
 }

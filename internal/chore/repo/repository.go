@@ -10,7 +10,9 @@ import (
 	config "donetick.com/core/config"
 	chModel "donetick.com/core/internal/chore/model"
 	cModel "donetick.com/core/internal/circle/model"
+	lModel "donetick.com/core/internal/label/model"
 	nModel "donetick.com/core/internal/notifier/model"
+	"donetick.com/core/internal/project/access"
 	pModel "donetick.com/core/internal/project/model"
 	storageModel "donetick.com/core/internal/storage/model"
 	stModel "donetick.com/core/internal/subtask/model"
@@ -37,23 +39,35 @@ func NewChoreRepository(db *gorm.DB, cfg *config.Config) *ChoreRepository {
 	return &ChoreRepository{db: db, dbType: cfg.Database.Type}
 }
 
+func preloadAssignees(db *gorm.DB) *gorm.DB {
+	return db.Order("chore_assignees.id ASC")
+}
+
 // privacyJoins adds the joins privacyPredicate depends on: the current user's row in
-// chore_assignees, and the project the chore belongs to (if any).
+// chore_assignees, the project the chore belongs to (if any), and the current
+// user's row in project_members for that project. Each join matches at most one
+// row per chore, so it never multiplies results.
 //
 // Use as: privacyJoins(db, userID).Where(privacyPredicate(userID))
 func privacyJoins(db *gorm.DB, userID int) *gorm.DB {
 	return db.
 		Joins("LEFT JOIN chore_assignees ON chores.id = chore_assignees.chore_id AND chore_assignees.user_id = ?", userID).
-		Joins("LEFT JOIN projects ON projects.id = chores.project_id")
+		Joins("LEFT JOIN projects ON projects.id = chores.project_id").
+		Joins("LEFT JOIN project_members ON project_members.project_id = chores.project_id AND project_members.user_id = ?", userID)
 }
 
 // privacyPredicate returns a GORM clause expression that enforces chore visibility
-// rules using bound parameters (no string interpolation). A chore in a private
-// project is visible only to the owner of that project — the chore's own privacy
-// flag and its assignees don't widen it, since a user who can't see the project
-// can't see what's inside it either. Everywhere else the chore's own rule applies:
+// rules using bound parameters (no string interpolation). A chore in a restricted
+// project is visible only to that project's audience: its owner, plus the listed
+// members when the project is shared with selected members. The chore's own
+// privacy flag and its assignees don't widen it, since a user who can't see the
+// project can't see what's inside it either. Everywhere else the chore's own rule
+// applies:
 //   - It is not private, OR
 //   - It is private AND (the user created it OR the user is assigned to it)
+//
+// Member rows only count while the project is marked shared_with_members, so a
+// stale row can never open a project that was switched back to "only me".
 //
 // Requires the joins added by privacyJoins.
 func privacyPredicate(userID int) clause.Expr {
@@ -61,7 +75,8 @@ func privacyPredicate(userID int) clause.Expr {
 		SQL: `(
 			((projects.id IS NULL OR projects.is_private = false)
 				AND ((chores.is_private = false) OR (chores.created_by = ? OR chore_assignees.user_id = ?)))
-			OR (projects.is_private = true AND projects.created_by = ?)
+			OR (projects.is_private = true AND (projects.created_by = ?
+				OR (projects.shared_with_members = true AND project_members.user_id IS NOT NULL)))
 		)`,
 		Vars: []interface{}{userID, userID, userID},
 	}
@@ -140,8 +155,8 @@ func choreViewerSet(chore *chModel.Chore, assigneeIDs []int, circleUserIDs []int
 }
 
 func projectAwareChoreViewerSet(chore *chModel.Chore, project *pModel.Project, assigneeIDs []int, circleUserIDs []int) map[int]struct{} {
-	if project != nil && project.IsPrivate {
-		return map[int]struct{}{project.CreatedBy: {}}
+	if viewers, restricted := access.ViewerSet(project); restricted {
+		return viewers
 	}
 	return choreViewerSet(chore, assigneeIDs, circleUserIDs)
 }
@@ -200,6 +215,9 @@ func (r *ChoreRepository) updateChoreVisibility(ctx context.Context, chore *chMo
 			for i := range projects {
 				projectsByID[projects[i].ID] = &projects[i]
 			}
+			if err := access.LoadMembers(ctx, tx, projectPointers(projects)...); err != nil {
+				return err
+			}
 		}
 
 		var previousChore chModel.Chore
@@ -227,16 +245,25 @@ func (r *ChoreRepository) updateChoreVisibility(ctx context.Context, chore *chMo
 
 			chore.IsPrivate = destinationProject.IsPrivate
 			chore.Project = destinationProject
-			if destinationProject.IsPrivate {
-				if chore.AssignStrategy == chModel.AssignmentStrategyNoAssignee {
-					assigneeIDs = nil
-					chore.AssignedTo = nil
-				} else {
-					assigneeIDs = []int{destinationProject.CreatedBy}
-					ownerID := destinationProject.CreatedBy
-					chore.AssignedTo = &ownerID
-				}
+			var err error
+			assigneeIDs, err = constrainAssigneesToProject(chore, destinationProject, assigneeIDs)
+			if err != nil {
+				return err
 			}
+		}
+
+		// A board placement only means something inside the project it was made in;
+		// carry it over when the project did not change, drop it (the chore lands
+		// unplaced, in the destination's first section) when it did, same as
+		// DetachProjectChores does when a project is deleted.
+		samePlacementScope := (previousChore.ProjectID == nil && chore.ProjectID == nil) ||
+			(previousChore.ProjectID != nil && chore.ProjectID != nil && *previousChore.ProjectID == *chore.ProjectID)
+		if samePlacementScope {
+			chore.SectionID = previousChore.SectionID
+			chore.BoardPosition = previousChore.BoardPosition
+		} else {
+			chore.SectionID = nil
+			chore.BoardPosition = 0
 		}
 
 		var previousAssignees []chModel.ChoreAssignees
@@ -262,6 +289,13 @@ func (r *ChoreRepository) updateChoreVisibility(ctx context.Context, chore *chMo
 			}
 		}
 		sort.Ints(revokedUserIDs)
+		grantedUserIDs := make([]int, 0)
+		for userID := range newViewers {
+			if _, sawBefore := previousViewers[userID]; !sawBefore {
+				grantedUserIDs = append(grantedUserIDs, userID)
+			}
+		}
+		sort.Ints(grantedUserIDs)
 		if len(revokedUserIDs) > 0 {
 			// Pending rows contain rendered text and may target users who just lost
 			// access. Remove them atomically; the handler regenerates authorized
@@ -272,7 +306,7 @@ func (r *ChoreRepository) updateChoreVisibility(ctx context.Context, chore *chMo
 			}
 		}
 
-		firstVersion, err := r.nextSyncVersionRangeWithDB(ctx, tx, chore.CircleID, 1+len(revokedUserIDs))
+		firstVersion, err := r.nextSyncVersionRangeWithDB(ctx, tx, chore.CircleID, 1)
 		if err != nil {
 			return err
 		}
@@ -298,24 +332,70 @@ func (r *ChoreRepository) updateChoreVisibility(ctx context.Context, chore *chMo
 				return err
 			}
 		}
-
-		tombstones := make([]syncModel.Tombstone, 0, len(revokedUserIDs))
-		for offset, userID := range revokedUserIDs {
-			tombstones = append(tombstones, syncModel.Tombstone{
-				CircleID:    chore.CircleID,
-				EntityType:  syncModel.EntityTypeChore,
-				EntityID:    chore.ID,
-				UserID:      &userID,
-				SyncVersion: firstVersion + int64(offset) + 1,
-			})
+		chore.Assignees = assignees
+		if err := syncRotationProgress(tx.WithContext(ctx), &previousChore, chore); err != nil {
+			return err
 		}
-		if len(tombstones) > 0 {
-			if err := tx.WithContext(ctx).Create(&tombstones).Error; err != nil {
+
+		if len(revokedUserIDs) > 0 || len(grantedUserIDs) > 0 {
+			if _, err := r.applyVisibilityDeltas(ctx, tx, chore.CircleID, []visibilityDelta{{
+				choreID: chore.ID,
+				revoked: revokedUserIDs,
+				granted: grantedUserIDs,
+			}}); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+}
+
+func projectPointers(projects []pModel.Project) []*pModel.Project {
+	out := make([]*pModel.Project, 0, len(projects))
+	for i := range projects {
+		out = append(out, &projects[i])
+	}
+	return out
+}
+
+// constrainAssigneesToProject applies the assignment rule of a restricted
+// destination project to a chore that is created in or moved into it, and returns
+// the assignee IDs to store. The chore's AssignedTo is adjusted in place.
+//
+// An owner-only project keeps the upstream behavior: the chore is pinned to the
+// owner (or left unassigned for no_assignee). A members project rejects anybody
+// who cannot see it instead of silently dropping them; an empty list ("Anyone")
+// stays empty and rotates among the project's audience.
+func constrainAssigneesToProject(chore *chModel.Chore, project *pModel.Project, assigneeIDs []int) ([]int, error) {
+	if project == nil || !project.IsPrivate {
+		return assigneeIDs, nil
+	}
+	if project.Visibility() == pModel.ProjectVisibilityPrivate {
+		if chore.AssignStrategy == chModel.AssignmentStrategyNoAssignee {
+			chore.AssignedTo = nil
+			return nil, nil
+		}
+		ownerID := project.CreatedBy
+		chore.AssignedTo = &ownerID
+		return []int{ownerID}, nil
+	}
+
+	viewers, _ := access.ViewerSet(project)
+	for _, id := range assigneeIDs {
+		if _, ok := viewers[id]; !ok {
+			return nil, ErrAssigneeOutsideProject
+		}
+	}
+	if chore.AssignedTo != nil && *chore.AssignedTo != 0 {
+		if _, ok := viewers[*chore.AssignedTo]; !ok {
+			return nil, ErrAssigneeOutsideProject
+		}
+	}
+	if chore.AssignStrategy == chModel.AssignmentStrategyNoAssignee {
+		chore.AssignedTo = nil
+		return nil, nil
+	}
+	return assigneeIDs, nil
 }
 
 func (r *ChoreRepository) UpdateChorePriority(c context.Context, userID int, choreID int, priority int, circleID int) error {
@@ -350,199 +430,24 @@ func (r *ChoreRepository) nextSyncVersionRange(ctx context.Context, circleID int
 	return r.nextSyncVersionRangeWithDB(ctx, r.db, circleID, count)
 }
 
-// projectChore is the subset of a chore SetProjectChoresPrivacy needs to decide what
-// to update.
-type projectChore struct {
-	ID             int
-	IsPrivate      bool
-	CreatedBy      int
-	AssignedTo     *int
-	AssignStrategy chModel.AssignmentStrategy
-}
-
-// SetProjectChoresPrivacy aligns is_private of every chore in a project with the
-// project's own flag, bumping each chore's sync_version and recording a
-// user-scoped tombstone for every circle member who loses visibility — the same
-// revocation contract UpdateChoreVisibility gives single-chore edits. It runs on
-// the provided tx (which may be r.db) so callers can keep the project update and
-// this propagation atomic.
+// SetProjectChoresPrivacy aligns every chore of a project with a flip between a
+// circle-wide project and an owner-only one. It is kept for callers that only know
+// the boolean flag; ApplyProjectAccessChange handles every visibility, including
+// projects shared with selected members.
 //
-// Turning a project private also narrows its chores down to the owner — the only
-// user who can still see them: assignees other than the owner are dropped, chores
+// Turning a project private narrows its chores down to the owner — the only user
+// who can still see them: assignees other than the owner are dropped, chores
 // assigned to "Anyone" are pinned to the owner, and an assigned_to pointing at
-// somebody else is moved over. Otherwise those users would keep getting reminders
-// and rotation turns for chores that vanished from their list.
+// somebody else is moved over. Users who lose visibility get user-scoped
+// tombstones, and pending notifications of affected chores are removed.
 func (r *ChoreRepository) SetProjectChoresPrivacy(ctx context.Context, tx *gorm.DB, circleID int, projectID int, ownerID int, isPrivate bool) error {
-	var chores []projectChore
-	if err := tx.WithContext(ctx).Model(&chModel.Chore{}).
-		Select("id, is_private, created_by, assigned_to, assign_strategy").
-		Where("project_id = ? AND circle_id = ?", projectID, circleID).
-		Scan(&chores).Error; err != nil {
-		return err
-	}
-	if len(chores) == 0 {
-		return nil
-	}
-
-	choreIDs := make([]int, 0, len(chores))
-	for _, chore := range chores {
-		choreIDs = append(choreIDs, chore.ID)
-	}
-
-	var circleUserIDs []int
-	if err := tx.WithContext(ctx).Table("user_circles").Where("circle_id = ? AND is_active = ?", circleID, true).Pluck("user_id", &circleUserIDs).Error; err != nil {
-		return err
-	}
-
-	var assignees []chModel.ChoreAssignees
-	if err := tx.WithContext(ctx).Where("chore_id IN ?", choreIDs).Find(&assignees).Error; err != nil {
-		return err
-	}
-	previousAssigneesByChore := map[int][]int{}
-	for _, assignee := range assignees {
-		previousAssigneesByChore[assignee.ChoreID] = append(previousAssigneesByChore[assignee.ChoreID], assignee.UserID)
-	}
-
-	// Only used when going private, to tell apart chores that need their assignees
-	// trimmed from the ones already down to the owner.
-	foreignAssignees := map[int]bool{}
-	ownerAssigned := map[int]bool{}
+	before := ProjectAccess{Visibility: pModel.ProjectVisibilityPrivate}
+	after := ProjectAccess{Visibility: pModel.ProjectVisibilityCircle}
 	if isPrivate {
-		for _, assignee := range assignees {
-			if assignee.UserID == ownerID {
-				ownerAssigned[assignee.ChoreID] = true
-			} else {
-				foreignAssignees[assignee.ChoreID] = true
-			}
-		}
+		before, after = after, before
 	}
-
-	type choreUpdate struct {
-		chore        projectChore
-		fields       map[string]interface{}
-		addSelf      bool
-		dropOld      bool
-		revokedUsers []int
-	}
-	var updates []choreUpdate
-	totalRevocations := 0
-	for _, chore := range chores {
-		update := choreUpdate{chore: chore, fields: map[string]interface{}{}}
-		if chore.IsPrivate != isPrivate {
-			update.fields["is_private"] = isPrivate
-		}
-		newAssigneeIDs := previousAssigneesByChore[chore.ID]
-		if isPrivate {
-			update.dropOld = foreignAssignees[chore.ID]
-			// A chore with no assignee at all means "Anyone", which now resolves to the
-			// owner — unless it is deliberately unassigned.
-			update.addSelf = !ownerAssigned[chore.ID] && chore.AssignStrategy != chModel.AssignmentStrategyNoAssignee
-			if chore.AssignedTo != nil && *chore.AssignedTo != ownerID {
-				if chore.AssignStrategy == chModel.AssignmentStrategyNoAssignee {
-					update.fields["assigned_to"] = nil
-				} else {
-					update.fields["assigned_to"] = ownerID
-				}
-			}
-			if update.dropOld {
-				trimmed := make([]int, 0, len(newAssigneeIDs))
-				for _, userID := range newAssigneeIDs {
-					if userID == ownerID {
-						trimmed = append(trimmed, userID)
-					}
-				}
-				newAssigneeIDs = trimmed
-			}
-			if update.addSelf {
-				newAssigneeIDs = append(newAssigneeIDs, ownerID)
-			}
-		}
-		// The project visibility itself changed even if this chore row was already
-		// aligned. Every chore therefore needs a sync bump and revocation check.
-		var previousViewers, newViewers map[int]struct{}
-		if isPrivate {
-			// Public project -> private project: the old chore-level rule is replaced
-			// by owner-only project visibility.
-			previousViewers = choreViewerSet(&chModel.Chore{IsPrivate: chore.IsPrivate, CreatedBy: chore.CreatedBy}, previousAssigneesByChore[chore.ID], circleUserIDs)
-			newViewers = map[int]struct{}{ownerID: {}}
-		} else {
-			// Private project -> public project: only the owner could previously see
-			// any contained chore; all chores become public after propagation.
-			previousViewers = map[int]struct{}{ownerID: {}}
-			newViewers = choreViewerSet(&chModel.Chore{IsPrivate: false, CreatedBy: chore.CreatedBy}, newAssigneeIDs, circleUserIDs)
-		}
-		for userID := range previousViewers {
-			if _, stillVisible := newViewers[userID]; !stillVisible {
-				update.revokedUsers = append(update.revokedUsers, userID)
-			}
-		}
-		sort.Ints(update.revokedUsers)
-		totalRevocations += len(update.revokedUsers)
-
-		updates = append(updates, update)
-	}
-	if len(updates) == 0 {
-		return nil
-	}
-
-	if isPrivate {
-		// Notifications contain rendered chore text and delivery targets. Remove
-		// pending rows before access is narrowed so they cannot disclose the chore
-		// after this transaction commits.
-		if err := tx.WithContext(ctx).Where("chore_id IN ? AND is_sent = ?", choreIDs, false).
-			Delete(&nModel.Notification{}).Error; err != nil {
-			return err
-		}
-	}
-
-	// One version per chore update, plus one per revocation tombstone, all from a
-	// single contiguous range so every row gets a distinct, increasing version.
-	nextVersion, err := r.nextSyncVersionRangeWithDB(ctx, tx, circleID, len(updates)+totalRevocations)
-	if err != nil {
-		return err
-	}
-
-	for _, update := range updates {
-		if update.dropOld {
-			if err := tx.WithContext(ctx).
-				Where("chore_id = ? AND user_id != ?", update.chore.ID, ownerID).
-				Delete(&chModel.ChoreAssignees{}).Error; err != nil {
-				return err
-			}
-		}
-		if update.addSelf {
-			if err := tx.WithContext(ctx).Create(&chModel.ChoreAssignees{
-				ChoreID: update.chore.ID,
-				UserID:  ownerID,
-			}).Error; err != nil {
-				return err
-			}
-		}
-		update.fields["sync_version"] = nextVersion
-		nextVersion++
-		if err := tx.WithContext(ctx).Model(&chModel.Chore{}).Where("id = ?", update.chore.ID).
-			Updates(update.fields).Error; err != nil {
-			return err
-		}
-
-		if len(update.revokedUsers) > 0 {
-			tombstones := make([]syncModel.Tombstone, 0, len(update.revokedUsers))
-			for _, userID := range update.revokedUsers {
-				tombstones = append(tombstones, syncModel.Tombstone{
-					CircleID:    circleID,
-					EntityType:  syncModel.EntityTypeChore,
-					EntityID:    update.chore.ID,
-					UserID:      &userID,
-					SyncVersion: nextVersion,
-				})
-				nextVersion++
-			}
-			if err := tx.WithContext(ctx).Create(&tombstones).Error; err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	_, err := r.ApplyProjectAccessChange(ctx, tx, circleID, projectID, ownerID, before, after)
+	return err
 }
 
 func (r *ChoreRepository) UpdateChores(c context.Context, chores []*chModel.Chore) error {
@@ -564,13 +469,89 @@ func (r *ChoreRepository) UpdateChores(c context.Context, chores []*chModel.Chor
 	}
 	return r.db.WithContext(c).Save(&chores).Error
 }
-func (r *ChoreRepository) CreateChore(c context.Context, chore *chModel.Chore) (int, error) {
-	nextVersion, err := r.nextSyncVersion(c, chore.CircleID)
-	if err != nil {
-		return 0, err
+
+// validateChorePlacement rejects a board section the chore's project does not
+// own, the same guard MoveChore applies. Without it any section id a client
+// sends is persisted as-is and the chore lands on another project's board or on
+// no board at all.
+func validateChorePlacement(ctx context.Context, db *gorm.DB, chore *chModel.Chore) error {
+	if chore.SectionID == nil {
+		return nil
 	}
-	chore.SyncVersion = nextVersion
-	if err := r.db.WithContext(c).Create(chore).Error; err != nil {
+	if chore.ProjectID == nil {
+		return ErrSectionOutsideProject
+	}
+	var sectionCount int64
+	if err := db.WithContext(ctx).Model(&pModel.ProjectSection{}).
+		Where("id = ? AND project_id = ?", *chore.SectionID, *chore.ProjectID).
+		Count(&sectionCount).Error; err != nil {
+		return err
+	}
+	if sectionCount == 0 {
+		return ErrSectionOutsideProject
+	}
+	return nil
+}
+
+// appendNewChore places newly created cards after every existing card. The
+// project lock also serializes creates with board moves on PostgreSQL; SQLite
+// serializes writes through the surrounding transaction.
+func (r *ChoreRepository) appendNewChore(ctx context.Context, tx *gorm.DB, chore *chModel.Chore) error {
+	if chore.ProjectID != nil && r.dbType == "postgres" {
+		var project pModel.Project
+		if err := tx.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).
+			Select("id").Where("id = ? AND circle_id = ?", *chore.ProjectID, chore.CircleID).
+			First(&project).Error; err != nil {
+			return err
+		}
+	}
+	if err := validateChorePlacement(ctx, tx, chore); err != nil {
+		return err
+	}
+	chore.BoardPosition = 0 // Never trust a copied or client-supplied position.
+	if chore.ProjectID == nil {
+		return nil
+	}
+	var firstSection pModel.ProjectSection
+	err := tx.WithContext(ctx).Where("project_id = ?", *chore.ProjectID).
+		Order("position ASC, id ASC").First(&firstSection).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil // The board has not been initialized yet.
+	}
+	if err != nil {
+		return err
+	}
+	if chore.SectionID == nil {
+		chore.SectionID = &firstSection.ID
+	}
+	query := tx.WithContext(ctx).Model(&chModel.Chore{}).
+		Where("project_id = ?", *chore.ProjectID)
+	if *chore.SectionID == firstSection.ID {
+		query = query.Where("(section_id = ? OR section_id IS NULL)", *chore.SectionID)
+	} else {
+		query = query.Where("section_id = ?", *chore.SectionID)
+	}
+	var lastPosition int
+	if err := query.Select("COALESCE(MAX(board_position), 0)").Scan(&lastPosition).Error; err != nil {
+		return err
+	}
+	chore.BoardPosition = max(0, lastPosition) + 1000
+	return nil
+}
+
+func (r *ChoreRepository) CreateChore(c context.Context, chore *chModel.Chore) (int, error) {
+	err := r.db.WithContext(c).Transaction(func(tx *gorm.DB) error {
+		if err := r.appendNewChore(c, tx, chore); err != nil {
+			return err
+		}
+		nextVersion, err := r.nextSyncVersionWithDB(c, tx, chore.CircleID)
+		if err != nil {
+			return err
+		}
+		chore.SyncVersion = nextVersion
+		return tx.WithContext(c).Create(chore).Error
+	})
+	if err != nil {
 		return 0, err
 	}
 	return chore.ID, nil
@@ -590,20 +571,23 @@ func (r *ChoreRepository) CreateChoreWithAssignees(ctx context.Context, chore *c
 			if err := query.Where("id = ? AND circle_id = ?", *chore.ProjectID, chore.CircleID).First(&project).Error; err != nil {
 				return errors.New("project not found")
 			}
+			if err := access.LoadMembers(ctx, tx, &project); err != nil {
+				return err
+			}
 			if !project.CanView(actingUserID) {
 				return errors.New("project not found")
 			}
 			chore.IsPrivate = project.IsPrivate
-			if project.IsPrivate {
-				if chore.AssignStrategy == chModel.AssignmentStrategyNoAssignee {
-					assigneeIDs = nil
-					chore.AssignedTo = nil
-				} else {
-					assigneeIDs = []int{project.CreatedBy}
-					ownerID := project.CreatedBy
-					chore.AssignedTo = &ownerID
-				}
+			var err error
+			assigneeIDs, err = constrainAssigneesToProject(chore, &project, assigneeIDs)
+			if err != nil {
+				return err
 			}
+		}
+		// Checked under the project's lock so a section cannot be moved or deleted
+		// between the check and the insert.
+		if err := r.appendNewChore(ctx, tx, chore); err != nil {
+			return err
 		}
 
 		nextVersion, err := r.nextSyncVersionWithDB(ctx, tx, chore.CircleID)
@@ -629,7 +613,8 @@ func (r *ChoreRepository) CreateChoreWithAssignees(ctx context.Context, chore *c
 				return err
 			}
 		}
-		return nil
+		chore.Assignees = assignees
+		return syncRotationProgress(tx.WithContext(ctx), nil, chore)
 	})
 	if err != nil {
 		return 0, err
@@ -641,18 +626,47 @@ func (r *ChoreRepository) GetChore(c context.Context, choreID int, userID int, c
 	var chore chModel.Chore
 	query := privacyJoins(r.db.WithContext(c).Model(&chModel.Chore{}), userID).
 		Preload("SubTasks", "chore_id = ?", choreID).
-		Preload("Assignees").
+		Preload("Assignees", preloadAssignees).
 		Preload("Project").
 		Preload("ThingChore").
-		Preload("LabelsV2").
+		Preload("LabelsV2", "is_shared = ? OR created_by = ?", true, userID).
 		Where("chores.id = ? AND chores.circle_id = ?", choreID, circleID).
 		Where(privacyPredicate(userID))
 
 	if err := query.First(&chore).Error; err != nil {
 		return nil, err
 	}
+	if err := access.LoadMembers(c, r.db, chore.Project); err != nil {
+		return nil, err
+	}
 	r.db.WithContext(c).Where("entity_type = ? AND entity_id = ?", storageModel.EntityTypeChoreAttachment, choreID).Find(&chore.Attachments)
 	return &chore, nil
+}
+
+// GetChoreForSystem loads a chore with the relations the notification planner and
+// realtime broadcaster need, without applying a user's visibility. Only for
+// server-side work that decides recipients itself.
+func (r *ChoreRepository) GetChoreForSystem(c context.Context, choreID int) (*chModel.Chore, error) {
+	var chore chModel.Chore
+	if err := r.db.WithContext(c).Preload("Assignees", preloadAssignees).Preload("Project").First(&chore, choreID).Error; err != nil {
+		return nil, err
+	}
+	if err := access.LoadMembers(c, r.db, chore.Project); err != nil {
+		return nil, err
+	}
+	return &chore, nil
+}
+
+// GetChoreLabelsForSystem is only for internal broadcasts, which redact labels
+// separately for each recipient. Never return its result directly from an API.
+func (r *ChoreRepository) GetChoreLabelsForSystem(ctx context.Context, choreID, circleID int) ([]lModel.Label, error) {
+	var labels []lModel.Label
+	err := r.db.WithContext(ctx).Model(&lModel.Label{}).
+		Joins("JOIN chore_labels ON chore_labels.label_id = labels.id").
+		Joins("JOIN chores ON chores.id = chore_labels.chore_id").
+		Where("chores.id = ? AND chores.circle_id = ?", choreID, circleID).
+		Distinct("labels.*").Find(&labels).Error
+	return labels, err
 }
 
 // GetChores retrieves chores for a user in a circle, respecting privacy and optionally filtered by sync version.
@@ -662,8 +676,8 @@ func (r *ChoreRepository) GetChores(c context.Context, circleID int, userID int,
 	var chores []*chModel.Chore
 
 	query := privacyJoins(r.db.WithContext(c).Model(&chModel.Chore{}), userID).
-		Preload("Assignees").
-		Preload("LabelsV2").
+		Preload("Assignees", preloadAssignees).
+		Preload("LabelsV2", "is_shared = ? OR created_by = ?", true, userID).
 		Where("chores.circle_id = ?", circleID).
 		Where(privacyPredicate(userID)).
 		Group("chores.id")
@@ -691,11 +705,37 @@ func (r *ChoreRepository) GetChores(c context.Context, circleID int, userID int,
 	return chores, nil
 }
 
+// GetChoresForDigest returns userID's own active chores (assigned directly to
+// them, not "Anyone" chores) across every circle in circleIDs that are either
+// already overdue or due before upcomingBefore -- the candidate set for a
+// daily/weekly digest. Visibility rules (private chores/projects) still apply
+// via privacyJoins/privacyPredicate, same as GetChores.
+func (r *ChoreRepository) GetChoresForDigest(c context.Context, userID int, circleIDs []int, upcomingBefore time.Time) ([]*chModel.Chore, error) {
+	if len(circleIDs) == 0 {
+		return nil, nil
+	}
+	var chores []*chModel.Chore
+	query := privacyJoins(r.db.WithContext(c), userID).
+		Preload("Project").
+		Where("chores.circle_id IN ?", circleIDs).
+		Where("chores.is_active = ?", true).
+		Where("chores.assigned_to = ?", userID).
+		Where("chores.next_due_date IS NOT NULL AND chores.next_due_date < ?", upcomingBefore).
+		Where(privacyPredicate(userID)).
+		Group("chores.id").
+		Order("chores.next_due_date asc")
+
+	if err := query.Find(&chores).Error; err != nil {
+		return nil, err
+	}
+	return chores, nil
+}
+
 func (r *ChoreRepository) GetArchivedChores(c context.Context, circleID int, userID int) ([]*chModel.Chore, error) {
 	var chores []*chModel.Chore
 	if err := privacyJoins(r.db.WithContext(c).Model(&chModel.Chore{}), userID).
-		Preload("Assignees").
-		Preload("LabelsV2").
+		Preload("Assignees", preloadAssignees).
+		Preload("LabelsV2", "is_shared = ? OR created_by = ?", true, userID).
 		Where("chores.circle_id = ?", circleID).
 		Where(privacyPredicate(userID)).
 		Where("is_active = ?", false).
@@ -719,6 +759,11 @@ func (r *ChoreRepository) DeleteChore(c context.Context, id int) (int64, error) 
 			return err
 		}
 
+		if tx.Migrator().HasTable(&chModel.AssignmentRotationProgress{}) {
+			if err := tx.Where("chore_id = ?", id).Delete(&chModel.AssignmentRotationProgress{}).Error; err != nil {
+				return err
+			}
+		}
 		// Delete all chore assignees
 		if err := tx.Where("chore_id = ?", id).Delete(&chModel.ChoreAssignees{}).Error; err != nil {
 			return err
@@ -781,21 +826,27 @@ func (r *ChoreRepository) SetChorePendingApproval(c context.Context, chore *chMo
 		return err
 	}
 	err = r.db.WithContext(c).Transaction(func(tx *gorm.DB) error {
-		// Look for existing chore history with start or pause status
+		// Look for existing chore history with start or pause status. Find avoids
+		// logging the expected no-row case as an error.
 		var existingHistory chModel.ChoreHistory
-		err := tx.Where("chore_id = ? AND status = ? ",
+		result := tx.Where("chore_id = ? AND status = ? ",
 			chore.ID, chModel.ChoreHistoryStatusStarted).
-			First(&existingHistory).Error
+			Order("id").
+			Limit(1).
+			Find(&existingHistory)
+		if result.Error != nil {
+			return result.Error
+		}
 
 		var ch *chModel.ChoreHistory
 		switch {
-		case err == nil:
+		case result.RowsAffected > 0:
 			// Update existing history record to mark as pending approval
 			existingHistory.PerformedAt = completedDate
 			existingHistory.Note = note
 			existingHistory.Status = chModel.ChoreHistoryStatusPendingApproval
 			ch = &existingHistory
-		case errors.Is(err, gorm.ErrRecordNotFound):
+		default:
 			// Create a new chore history record
 			ch = &chModel.ChoreHistory{
 				ChoreID:     chore.ID,
@@ -806,7 +857,12 @@ func (r *ChoreRepository) SetChorePendingApproval(c context.Context, chore *chMo
 				Note:        note,
 				Status:      chModel.ChoreHistoryStatusPendingApproval,
 			}
-		default:
+		}
+
+		var rotationProgress chModel.AssignmentRotationProgress
+		if err := tx.Where("chore_id = ?", chore.ID).First(&rotationProgress).Error; err == nil {
+			ch.RotationProgress = copyRotationProgress(&rotationProgress)
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
 
@@ -840,24 +896,52 @@ func (r *ChoreRepository) SetChorePendingApproval(c context.Context, chore *chMo
 	return err
 }
 
+// setNextScheduleUpdates decides how a chore continues after it has been
+// completed, approved or skipped: recurring chores move to the next assignee,
+// trigger chores are archived, always chores stay active and one-time chores
+// are archived.
+func setNextScheduleUpdates(choreUpdates map[string]interface{}, chore *chModel.Chore, dueDate *time.Time, nextAssignedTo *int) {
+	switch {
+	case dueDate != nil:
+		choreUpdates["assigned_to"] = nextAssignedTo
+	case chore.FrequencyType == "trigger":
+		// In case of trigger frequency type we need to still set the next assigned but need the task archived.
+		choreUpdates["assigned_to"] = nextAssignedTo
+		choreUpdates["is_active"] = false
+	case chore.FrequencyType == "always":
+		// Always chores have no due date but stay active and available immediately after completion.
+		choreUpdates["assigned_to"] = nextAssignedTo
+	default:
+		// one time task
+		choreUpdates["is_active"] = false
+	}
+}
+
+// completionLimitReached reports whether a chore has met its lifetime
+// completion limit. The count is derived from history and must be read inside
+// the completing transaction, after the new history row is written: reading it
+// earlier lets two concurrent completions both see one slot left and both
+// schedule a next occurrence.
+func completionLimitReached(tx *gorm.DB, chore *chModel.Chore) (bool, error) {
+	limit := chore.FrequencyMetadataV2.CompletionLimit()
+	if limit == nil {
+		return false, nil
+	}
+	var count int64
+	if err := tx.Model(&chModel.ChoreHistory{}).
+		Where("chore_id = ? AND status = ?", chore.ID, chModel.ChoreHistoryStatusCompleted).
+		Count(&count).Error; err != nil {
+		return false, err
+	}
+	return count >= int64(*limit), nil
+}
+
 func (r *ChoreRepository) ApproveChore(c context.Context, chore *chModel.Chore, adminUserID int, dueDate *time.Time, nextAssignedTo *int, applyPoints bool) error {
 	nextVersion, err := r.nextSyncVersion(c, chore.CircleID)
 	if err != nil {
 		return err
 	}
 	err = r.db.WithContext(c).Transaction(func(tx *gorm.DB) error {
-		choreUpdates := map[string]interface{}{}
-		choreUpdates["next_due_date"] = dueDate
-		choreUpdates["status"] = chModel.ChoreStatusNoStatus
-		choreUpdates["sync_version"] = nextVersion
-
-		if dueDate != nil {
-			choreUpdates["assigned_to"] = nextAssignedTo
-		} else {
-			// one time task
-			choreUpdates["is_active"] = false
-		}
-
 		// Get the latest history entry that's pending approval and update it to completed
 		var history chModel.ChoreHistory
 		err := tx.Where("chore_id = ? AND status = ?", chore.ID, chModel.ChoreHistoryStatusPendingApproval).
@@ -884,12 +968,39 @@ func (r *ChoreRepository) ApproveChore(c context.Context, chore *chModel.Chore, 
 			return err
 		}
 
+		// Decided here, not in the handler: the count has to include the
+		// history row just marked completed.
+		reached, err := completionLimitReached(tx, chore)
+		if err != nil {
+			return err
+		}
+		if reached {
+			dueDate = nil
+		}
+		nextAssignedTo, beforeProgress, err := nextConfiguredAssignee(tx, chore, dueDate, nextAssignedTo, true)
+		if err != nil {
+			return err
+		}
+		if history.RotationProgress == nil {
+			history.RotationProgress = beforeProgress
+			if err := tx.Save(&history).Error; err != nil {
+				return err
+			}
+		}
+
+		choreUpdates := map[string]interface{}{}
+		choreUpdates["next_due_date"] = dueDate
+		choreUpdates["status"] = chModel.ChoreStatusNoStatus
+		choreUpdates["sync_version"] = nextVersion
+
+		setNextScheduleUpdates(choreUpdates, chore, dueDate, nextAssignedTo)
+
 		// Perform the update operation once, using the prepared updates map.
 		if err := tx.Model(&chModel.Chore{}).Where("id = ?", chore.ID).Updates(choreUpdates).Error; err != nil {
 			return err
 		}
 
-		return nil
+		return r.applyCompletionActions(c, tx, chore)
 	})
 	return err
 }
@@ -936,42 +1047,27 @@ func (r *ChoreRepository) CompleteChore(c context.Context, chore *chModel.Chore,
 		return err
 	}
 	err = r.db.WithContext(c).Transaction(func(tx *gorm.DB) error {
-
-		choreUpdates := map[string]interface{}{}
-		choreUpdates["next_due_date"] = dueDate
-		choreUpdates["status"] = chModel.ChoreStatusNoStatus
-		choreUpdates["sync_version"] = nextVersion
-
-		switch {
-		case dueDate != nil:
-			choreUpdates["assigned_to"] = nextAssignedTo
-		case chore.FrequencyType == "trigger":
-			// In case of trigger frequency type we need to still set the next assigned but need the task archived.
-			choreUpdates["assigned_to"] = nextAssignedTo
-			choreUpdates["is_active"] = false
-		case chore.FrequencyType == "always":
-			// Always chores have no due date but stay active and available immediately after completion.
-			choreUpdates["assigned_to"] = nextAssignedTo
-		default:
-			// one time task
-			choreUpdates["is_active"] = false
-		}
-
-		// Look for existing chore history with start or pause status
+		// Look for existing chore history with start or pause status. Find avoids
+		// logging the expected no-row case as an error.
 		var existingHistory chModel.ChoreHistory
-		err := tx.Where("chore_id = ? AND status = ? ",
+		result := tx.Where("chore_id = ? AND status = ? ",
 			chore.ID, chModel.ChoreHistoryStatusStarted).
-			First(&existingHistory).Error
+			Order("id").
+			Limit(1).
+			Find(&existingHistory)
+		if result.Error != nil {
+			return result.Error
+		}
 
 		var ch *chModel.ChoreHistory
 		switch {
-		case err == nil:
+		case result.RowsAffected > 0:
 			// Update existing history record
 			existingHistory.PerformedAt = completedDate
 			existingHistory.Note = note
 			existingHistory.Status = chModel.ChoreHistoryStatusCompleted
 			ch = &existingHistory
-		case errors.Is(err, gorm.ErrRecordNotFound):
+		default:
 			// Create a new chore history record
 			ch = &chModel.ChoreHistory{
 				ChoreID:     chore.ID,
@@ -982,8 +1078,6 @@ func (r *ChoreRepository) CompleteChore(c context.Context, chore *chModel.Chore,
 				Note:        note,
 				Status:      chModel.ChoreHistoryStatusCompleted,
 			}
-		default:
-			return err
 		}
 
 		// Update UserCirclee Points :
@@ -994,14 +1088,40 @@ func (r *ChoreRepository) CompleteChore(c context.Context, chore *chModel.Chore,
 			}
 		}
 		ch.SyncVersion = nextVersion
+		if err := tx.Save(ch).Error; err != nil {
+			return err
+		}
+
+		// Decided here, not in the handler: the count has to include the
+		// history row written just above.
+		reached, err := completionLimitReached(tx, chore)
+		if err != nil {
+			return err
+		}
+		if reached {
+			dueDate = nil
+		}
+		nextAssignedTo, beforeProgress, err := nextConfiguredAssignee(tx, chore, dueDate, nextAssignedTo, true)
+		if err != nil {
+			return err
+		}
+		ch.RotationProgress = beforeProgress
+		if err := tx.Save(ch).Error; err != nil {
+			return err
+		}
+
+		choreUpdates := map[string]interface{}{}
+		choreUpdates["next_due_date"] = dueDate
+		choreUpdates["status"] = chModel.ChoreStatusNoStatus
+		choreUpdates["sync_version"] = nextVersion
+
+		setNextScheduleUpdates(choreUpdates, chore, dueDate, nextAssignedTo)
+
 		// Perform the update operation once, using the prepared updates map.
 		if err := tx.Model(&chModel.Chore{}).Where("id = ?", chore.ID).Updates(choreUpdates).Error; err != nil {
 			return err
 		}
 
-		if err := tx.Save(ch).Error; err != nil {
-			return err
-		}
 		// if there is any time session associated with the chore, mark them as finished:
 		var timeSessions []*chModel.TimeSession
 		tx.Model(&chModel.TimeSession{}).Where("chore_id = ? AND status < ?", chore.ID, chModel.TimeSessionStatusCompleted).Find(&timeSessions)
@@ -1014,7 +1134,7 @@ func (r *ChoreRepository) CompleteChore(c context.Context, chore *chModel.Chore,
 			}
 		}
 
-		return nil
+		return r.applyCompletionActions(c, tx, chore)
 	})
 	return err
 }
@@ -1025,21 +1145,20 @@ func (r *ChoreRepository) SkipChore(c context.Context, chore *chModel.Chore, use
 		return err
 	}
 	err = r.db.WithContext(c).Transaction(func(tx *gorm.DB) error {
+		nextAssignedTo, beforeProgress, err := nextConfiguredAssignee(tx, chore, dueDate, nextAssignedTo, false)
+		if err != nil {
+			return err
+		}
 		choreUpdates := map[string]interface{}{}
 		choreUpdates["next_due_date"] = dueDate
 		choreUpdates["status"] = chModel.ChoreStatusNoStatus
 		choreUpdates["sync_version"] = nextVersion
 
-		if dueDate != nil {
-			choreUpdates["assigned_to"] = nextAssignedTo
-		} else {
-			// one time task
-			choreUpdates["is_active"] = false
-		}
+		setNextScheduleUpdates(choreUpdates, chore, dueDate, nextAssignedTo)
 
 		// Look for existing chore history with start or pause status
 		var existingHistory chModel.ChoreHistory
-		err := tx.Where("chore_id = ? AND status = ? ",
+		err = tx.Where("chore_id = ? AND status = ? ",
 			chore.ID, chModel.ChoreHistoryStatusStarted).
 			First(&existingHistory).Error
 
@@ -1072,6 +1191,7 @@ func (r *ChoreRepository) SkipChore(c context.Context, chore *chModel.Chore, use
 		}
 
 		ch.SyncVersion = nextVersion
+		ch.RotationProgress = beforeProgress
 		// Perform the update operation once, using the prepared updates map.
 		if err := tx.Model(&chModel.Chore{}).Where("id = ?", chore.ID).Updates(choreUpdates).Error; err != nil {
 			return err
@@ -1330,6 +1450,7 @@ func (r *ChoreRepository) GetChoreDetailByID(c context.Context, choreID int, cir
 	var choreDetail chModel.ChoreDetail
 	if err := privacyJoins(r.db.WithContext(c).Table("chores"), userID).
 		Preload("Subtasks").
+		Preload("Assignees", preloadAssignees).
 		Select(`
         chores.id, 
         chores.name,
@@ -1342,6 +1463,10 @@ func (r *ChoreRepository) GetChoreDetailByID(c context.Context, choreID int, cir
 		chores.completion_window,
 		chores.status,
 		chores.is_active,
+		chores.circle_id,
+		chores.is_private,
+		chores.assign_strategy,
+		chores.project_id,
 		chores.sync_version,
 		CAST(MAX(time_sessions.duration) AS INTEGER) as duration,
 		time_sessions.start_time as start_time,
@@ -1419,9 +1544,8 @@ func (r *ChoreRepository) GetChoresHistoryByUserID(c context.Context, userID int
 		Select("chore_histories.*, circles.id as circle_id, time_sessions.duration, time_sessions.start_time, time_sessions.updated_at as timer_updated_at").
 		Joins("LEFT JOIN chores ON chore_histories.chore_id = chores.id").
 		Joins("LEFT JOIN circles ON chores.circle_id = circles.id").
-		Joins("LEFT JOIN time_sessions ON chore_histories.id = time_sessions.chore_history_id").
-		Joins("LEFT JOIN chore_assignees ON chores.id = chore_assignees.chore_id AND chore_assignees.user_id = ?", userID).
-		Joins("LEFT JOIN projects ON projects.id = chores.project_id").
+		Joins("LEFT JOIN time_sessions ON chore_histories.id = time_sessions.chore_history_id")
+	query = privacyJoins(query, userID).
 		Where("circles.id = ? AND chore_histories.updated_at > ?", circleID, since).
 		Where(privacyPredicate(userID)).
 		Order("chore_histories.performed_at desc, chore_histories.updated_at desc")
@@ -1606,9 +1730,8 @@ func (r *ChoreRepository) GetChoresHistoryByCircle(c context.Context, circleID i
 		Table("chore_histories").
 		Select("chore_histories.*, time_sessions.duration").
 		Joins("JOIN chores ON chores.id = chore_histories.chore_id").
-		Joins("LEFT JOIN time_sessions ON time_sessions.chore_history_id = chore_histories.id").
-		Joins("LEFT JOIN chore_assignees ON chores.id = chore_assignees.chore_id AND chore_assignees.user_id = ?", userID).
-		Joins("LEFT JOIN projects ON projects.id = chores.project_id").
+		Joins("LEFT JOIN time_sessions ON time_sessions.chore_history_id = chore_histories.id")
+	query = privacyJoins(query, userID).
 		Where("chores.circle_id = ?", circleID).
 		Where(privacyPredicate(userID))
 
@@ -1632,16 +1755,27 @@ func (r *ChoreRepository) GetChoresHistoryByCircle(c context.Context, circleID i
 func (r *ChoreRepository) GetUserLastChoreAction(c context.Context, choreID int, userID int, timeLimit time.Duration) (*chModel.ChoreHistory, error) {
 	var history chModel.ChoreHistory
 	cutoffTime := time.Now().UTC().Add(-timeLimit)
+	actionTime := "COALESCE(updated_at, created_at)"
+	cutoff := "?"
+	if r.db.Dialector.Name() == "sqlite" {
+		// SQLite stores GORM timestamps as text with their original offset.
+		// Compare instants, so a local-time row does not extend the undo window.
+		actionTime = "julianday(" + actionTime + ")"
+		cutoff = "julianday(?)"
+	}
 
+	// A started timer row may have been created long before it is completed.
+	// Use its latest write time so the completed action is still undoable for
+	// the configured window, while falling back to creation time for old rows.
 	err := r.db.WithContext(c).
-		Where("chore_id = ? AND completed_by = ? AND created_at > ?", choreID, userID, cutoffTime).
+		Where("chore_id = ? AND completed_by = ? AND "+actionTime+" > "+cutoff, choreID, userID, cutoffTime).
 		Where("status IN (?)", []chModel.ChoreHistoryStatus{
 			chModel.ChoreHistoryStatusCompleted,
 			chModel.ChoreHistoryStatusSkipped,
 			chModel.ChoreHistoryStatusPendingApproval,
 			chModel.ChoreHistoryStatusRejected,
 		}).
-		Order("created_at desc").
+		Order(actionTime + " desc, id desc").
 		First(&history).Error
 
 	if err != nil {
@@ -1708,6 +1842,14 @@ func (r *ChoreRepository) UndoChoreAction(c context.Context, choreID int, histor
 			if err := tx.Model(&cModel.UserCircle{}).
 				Where("user_id = ? AND circle_id = ?", historyToUndo.CompletedBy, chore.CircleID).
 				Update("points", gorm.Expr("points - ?", *historyToUndo.Points)).Error; err != nil {
+				return err
+			}
+		}
+
+		if historyToUndo.RotationProgress != nil {
+			restored := copyRotationProgress(historyToUndo.RotationProgress)
+			restored.ChoreID = choreID
+			if err := tx.Save(restored).Error; err != nil {
 				return err
 			}
 		}
