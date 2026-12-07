@@ -15,9 +15,15 @@ if ! printf '%s\n' "$version" | LC_ALL=C grep -Eq "^$core\\.$core\\.$core\\+upst
   printf '%s\n' 'Invalid VERSION: expected X.Y.Z+upstream.X.Y.Z[-prerelease]' >&2
   exit 1
 fi
-upstream_tag="v${version#*+upstream.}"
-if ! git -C "$repo_dir" merge-base --is-ancestor "$upstream_tag" HEAD; then
-  printf 'Upstream tag %s must exist and be integrated before building.\n' "$upstream_tag" >&2
+upstream_commit=$(cat "$repo_dir/UPSTREAM_COMMIT")
+case "$upstream_commit" in
+  ''|*[!0-9a-f]*)
+    printf '%s\n' 'Invalid UPSTREAM_COMMIT: expected a full commit SHA.' >&2
+    exit 1
+    ;;
+esac
+if [ "${#upstream_commit}" -ne 40 ] || ! git -C "$repo_dir" merge-base --is-ancestor "$upstream_commit" HEAD; then
+  printf '%s\n' 'The pinned upstream commit must exist and be integrated before building.' >&2
   exit 1
 fi
 source_dirty=false
