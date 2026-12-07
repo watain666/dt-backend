@@ -1,12 +1,13 @@
 package chore
 
 import (
+	"net/http"
+
 	chModel "donetick.com/core/internal/chore/model"
 	nps "donetick.com/core/internal/notifier/service"
 	uModel "donetick.com/core/internal/user/model"
 	"donetick.com/core/logging"
 	"github.com/gin-gonic/gin"
-	"net/http"
 )
 
 func (h *Handler) sendTelegramNudge(c *gin.Context, chore *chModel.Chore, from *uModel.UserDetails, req NudgeRequest) {

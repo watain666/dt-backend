@@ -1,12 +1,13 @@
 package service
 
 import (
+	"strings"
+	"testing"
+
 	cModel "donetick.com/core/internal/circle/model"
 	nModel "donetick.com/core/internal/notifier/model"
 	pModel "donetick.com/core/internal/project/model"
 	uModel "donetick.com/core/internal/user/model"
-	"strings"
-	"testing"
 )
 
 func TestTelegramNudgeConfiguredGroupReplacesPersonal(t *testing.T) {

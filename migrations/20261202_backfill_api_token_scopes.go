@@ -50,7 +50,7 @@ func (m BackfillAPITokenScopes20261202) Up(ctx context.Context, db *gorm.DB) err
 		return err
 	}
 
-	// The full catalog reproduces pre-scopes behaviour, where any valid token
+	// The full catalog reproduces pre-scopes behavior, where any valid token
 	// could reach any token-accessible route.
 	encoded, err := json.Marshal(auth.APITokenScopes())
 	if err != nil {
