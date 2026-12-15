@@ -43,7 +43,7 @@ const (
 	// changes when the server is upgraded.
 	cacheTTLMs = 5 * 60 * 1000
 
-	instructions = "Donetick is a task and chore manager shared by a household or team, called a circle. " +
+	instructions = "Donetiaui is a task and chore manager shared by a household or team, called a circle. " +
 		"Everything is addressed by numeric id: call the matching list tool first to find the id you need. " +
 		"Dates and times are RFC 3339 timestamps, for example 2026-01-31T18:00:00Z."
 )
@@ -73,8 +73,8 @@ func newHandler(cfg *config.Config, users tokenLookup, engine *gin.Engine) *Hand
 		users: users,
 		api:   engine,
 		serverInfo: map[string]any{
-			"name":    "donetick",
-			"title":   "Donetick",
+			"name":    "donetiaui",
+			"title":   "Donetiaui",
 			"version": version,
 		},
 	}
@@ -109,7 +109,7 @@ func (h *Handler) authenticate(c *gin.Context) {
 }
 
 func unauthorized(c *gin.Context, reason string) {
-	c.Header("WWW-Authenticate", `Bearer realm="donetick"`)
+	c.Header("WWW-Authenticate", `Bearer realm="donetiaui"`)
 	c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": reason})
 }
 
@@ -335,7 +335,7 @@ func apiErrorText(response apiResponse) string {
 	if payload.Details != "" {
 		reason += " (" + payload.Details + ")"
 	}
-	return fmt.Sprintf("Donetick refused the request (HTTP %d): %s", response.status, reason)
+	return fmt.Sprintf("Donetiaui refused the request (HTTP %d): %s", response.status, reason)
 }
 
 // callAPI replays a tool call against the HTTP API without leaving the

@@ -166,7 +166,7 @@ func TestToolCallErrors(t *testing.T) {
 		{"state of the wrong type", "set_thing_state", map[string]any{"id": 1, "state": []int{1}}, "state must be a string, a number or a boolean"},
 		{"filter without conditions", "create_filter", map[string]any{"name": "All"}, "conditions is required"},
 		{"record that does not exist", "update_label", map[string]any{"id": 999, "name": "Gone"}, "there is no label with id 999"},
-		{"chore that does not exist", "update_chore", map[string]any{"id": 999, "name": "Gone"}, "Donetick refused the request"},
+		{"chore that does not exist", "update_chore", map[string]any{"id": 999, "name": "Gone"}, "Donetiaui refused the request"},
 		{"value the API turns down", "create_chore", map[string]any{"name": "Dust", "assignStrategy": "whoever"}, "Invalid request format ("},
 		// A name in the wrong case would be read as the argument and then left out.
 		{"argument in the wrong case", "create_chore", map[string]any{"Name": "Dust"}, `unknown field "Name"`},

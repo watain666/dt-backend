@@ -30,7 +30,7 @@ source_dirty=false
 if [ -n "$(git -C "$repo_dir" status --porcelain --untracked-files=normal)" ]; then
   source_dirty=true
 fi
-image=${DONETICK_IMAGE:-donetick-selfhosted:local}
+image=${DONETIAUI_IMAGE:-${DONETICK_IMAGE:-donetiaui-selfhosted:local}}
 
 # VERSION owns the release identity; Git separately records the source build.
 # Ignore old DONETICK_VERSION/COMMIT settings in the environment or Compose .env.
@@ -40,5 +40,5 @@ exec docker build "$@" \
   --build-arg "COMMIT=$commit" \
   --label "org.opencontainers.image.version=$version" \
   --label "org.opencontainers.image.revision=$commit" \
-  --label "co.tiaui.donetick.source.dirty=$source_dirty" \
+  --label "co.tiaui.donetiaui.source.dirty=$source_dirty" \
   --tag "$image" "$repo_dir"

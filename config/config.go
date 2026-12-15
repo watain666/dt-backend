@@ -498,6 +498,7 @@ var weakSecrets = []string{
 	"123456",
 	"changeme",
 	"donetick",
+	"donetiaui",
 	"jwt",
 	"token",
 	"key",

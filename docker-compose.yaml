@@ -1,11 +1,15 @@
-name: donetick
+name: donetiaui
 
 services:
-  donetick:
-    image: donetick-selfhosted:local
+  donetiaui:
+    image: donetiaui-selfhosted:local
     # Build this image with ./scripts/build-selfhosted.sh before starting.
-    container_name: donetick
+    container_name: donetiaui
     restart: unless-stopped
+    networks:
+      default:
+        aliases:
+          - donetick
     ports:
       - "127.0.0.1:2021:2021"
     volumes:
@@ -36,7 +40,7 @@ services:
     secrets:
       - cloudflare_tunnel_token
     depends_on:
-      donetick:
+      donetiaui:
         condition: service_healthy
     logging:
       driver: json-file
