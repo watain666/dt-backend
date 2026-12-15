@@ -579,7 +579,7 @@ func TestBuildICalFeed_Empty(t *testing.T) {
 	if strings.Contains(result, "BEGIN:VEVENT") {
 		t.Error("should not contain VEVENT for empty chore list")
 	}
-	if !strings.Contains(result, "X-WR-CALNAME:Donetick - Test User") {
+	if !strings.Contains(result, "X-WR-CALNAME:Donetiaui - Test User") {
 		t.Error("missing calendar name")
 	}
 	if !strings.Contains(result, "X-WR-TIMEZONE:America/New_York") {
@@ -631,7 +631,7 @@ func TestBuildICalFeed_BasicChore(t *testing.T) {
 	}{
 		{"VEVENT start", "BEGIN:VEVENT"},
 		{"VEVENT end", "END:VEVENT"},
-		{"UID", "UID:chore-42@donetick"},
+		{"UID", "UID:chore-42@donetiaui"},
 		{"DTSTART", "DTSTART:20250615T100000Z"},
 		{"SUMMARY", "SUMMARY:Kitchen Cleaning"},
 		{"PRIORITY", "PRIORITY:5"},
@@ -777,13 +777,13 @@ func TestBuildICalFeed_MultipleChores(t *testing.T) {
 		t.Errorf("expected 2 VEVENTs, got %d", eventCount)
 	}
 
-	if !strings.Contains(result, "chore-1@donetick") {
+	if !strings.Contains(result, "chore-1@donetiaui") {
 		t.Error("missing UID for chore 1")
 	}
-	if !strings.Contains(result, "chore-2@donetick") {
+	if !strings.Contains(result, "chore-2@donetiaui") {
 		t.Error("missing UID for chore 2")
 	}
-	if strings.Contains(result, "chore-3@donetick") {
+	if strings.Contains(result, "chore-3@donetiaui") {
 		t.Error("chore 3 (no due date) should not be included")
 	}
 }

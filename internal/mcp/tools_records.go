@@ -245,7 +245,7 @@ var filterTools = []tool{
 	{
 		Name:        "list_filters",
 		Title:       "List filters",
-		Description: "List the user's saved filters. A filter is a saved set of conditions the Donetick app uses to show a selection of chores.",
+		Description: "List the user's saved filters. A filter is a saved set of conditions the Donetiaui app uses to show a selection of chores.",
 		InputSchema: inputs(nil),
 		Annotations: readOnly,
 		run:         fixed(http.MethodGet, "/api/v1/filters"),
@@ -253,7 +253,7 @@ var filterTools = []tool{
 	{
 		Name:        "create_filter",
 		Title:       "Create filter",
-		Description: "Save a filter for the Donetick app to show. Returns the new filter. To answer a question about chores, read them with list_chores instead.",
+		Description: "Save a filter for the Donetiaui app to show. Returns the new filter. To answer a question about chores, read them with list_chores instead.",
 		InputSchema: inputs(filterProperties, "name", "conditions"),
 		Annotations: additive,
 		run: request(func(arguments json.RawMessage) (apiCall, error) {

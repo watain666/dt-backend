@@ -37,10 +37,10 @@
 
 ```sh
 ./scripts/build-selfhosted.sh
-docker compose up -d --no-build --wait donetick
+docker compose up -d --no-build --wait donetiaui
 ```
 
 建置會驗證 `UPSTREAM_COMMIT` 存在且屬於來源歷史，不依賴官方是否建立 tag。`/api/v1/resource.api_version` 與
 `/health.version` 回傳 `VERSION` 原文；完整來源 commit 另由 `api_commit`、
 `/health.commit` 與映像 revision label 記錄。未提交修改另記錄於映像的
-`co.tiaui.donetick.source.dirty` label，不附加在發行版號上。
+`co.tiaui.donetiaui.source.dirty` label，不附加在發行版號上。

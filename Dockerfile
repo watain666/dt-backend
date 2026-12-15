@@ -30,7 +30,7 @@ RUN BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ) && \
       -X donetick.com/core/config.Version=${VERSION} \
       -X donetick.com/core/config.Commit=${COMMIT} \
       -X donetick.com/core/config.BuildDate=${BUILD_DATE}" \
-      -buildvcs=false -o /donetick .
+      -buildvcs=false -o /donetiaui .
 
 # Stage 2: Create a smaller runtime image
 FROM alpine:latest
@@ -39,7 +39,7 @@ FROM alpine:latest
 RUN apk --no-cache add ca-certificates libc6-compat tzdata
 
 # Copy the binary and config folder from the builder stage
-COPY --from=builder /donetick /donetick
+COPY --from=builder /donetiaui /donetiaui
 COPY --from=builder /usr/src/app/config /config
 
 # Set environment variables; override at `docker run`/compose time to pick
@@ -53,4 +53,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD wget --quiet --tries=1 --spider http://localhost:2021/api/v1/health || exit 1
 
 # Command to run the application
-CMD ["/donetick"]
+CMD ["/donetiaui"]

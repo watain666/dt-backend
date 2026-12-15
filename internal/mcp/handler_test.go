@@ -61,7 +61,7 @@ func TestLegacyHandshake(t *testing.T) {
 		require.Equal(t, http.StatusOK, r.status, r.body)
 		require.Equal(t, want, r.result["protocolVersion"], "requested %s", requested)
 		require.Equal(t, map[string]any{"tools": map[string]any{}}, r.result["capabilities"])
-		require.Equal(t, "donetick", r.result["serverInfo"].(map[string]any)["name"])
+		require.Equal(t, "donetiaui", r.result["serverInfo"].(map[string]any)["name"])
 		require.NotEmpty(t, r.result["instructions"])
 		require.NotContains(t, r.result, "resultType", "handshake clients get the result shape of their revision")
 	}
@@ -92,7 +92,7 @@ func TestLegacyHandshake(t *testing.T) {
 
 func TestModernRequests(t *testing.T) {
 	engine, _ := newServer(t)
-	serverInfo := map[string]any{"name": "donetick", "title": "Donetick", "version": "dev"}
+	serverInfo := map[string]any{"name": "donetiaui", "title": "Donetiaui", "version": "dev"}
 	mustCall[map[string]any](t, engine, alexToken, "create_label", map[string]any{"name": "Kitchen"})
 
 	body, headers := modern("server/discover", nil)
@@ -362,7 +362,7 @@ func TestAPIRequestsCarryTheCallersIdentity(t *testing.T) {
 
 	t.Run("an error from the API is passed on", func(t *testing.T) {
 		text := mustFail(t, engine, alexToken, "list_labels", nil)
-		require.Equal(t, "Donetick refused the request (HTTP 403): Not for you (ask an admin)", text)
+		require.Equal(t, "Donetiaui refused the request (HTTP 403): Not for you (ask an admin)", text)
 	})
 
 	t.Run("a crash in the API is an internal error", func(t *testing.T) {
